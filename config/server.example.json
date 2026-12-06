@@ -1,0 +1,9 @@
+{
+  "listen_ip": "<服务器实际网卡IPv4>",
+  "listen_port": 9000,
+  "tls_certificate": "/etc/chat-online/fullchain.pem",
+  "tls_private_key": "/etc/chat-online/private.key",
+  "accounts_db": "/var/lib/chat-online/accounts.sqlite3",
+  "log_level": "info",
+  "max_connections": 256
+}

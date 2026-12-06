@@ -1,0 +1,30 @@
+[Unit]
+Description=ChatOnlineService TLS chat server
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=chat-online
+Group=chat-online
+StateDirectory=chat-online
+ExecStart=/usr/local/bin/chat-server /etc/chat-online/server.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+Environment=CHAT_JOURNAL_PREFIX=1
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chat-online
+SyslogLevelPrefix=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

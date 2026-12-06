@@ -1,0 +1,113 @@
+#include "server.hpp"
+#include "session.hpp"
+#include "log.hpp"
+#include <openssl/ssl.h>
+
+using asio::ip::tcp;
+using namespace std::chrono_literals;
+
+Server::Server(asio::io_context& io, Config config)
+    : io_(io), config_(std::move(config)), acceptor_(io), retry_(io) {
+    tls_.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_compression);
+    if (SSL_CTX_set_min_proto_version(tls_.native_handle(), TLS1_2_VERSION) != 1)
+        throw std::runtime_error("cannot set minimum TLS version");
+    tls_.use_certificate_chain_file(config_.certificate);
+    tls_.use_private_key_file(config_.private_key, asio::ssl::context::pem);
+    if (SSL_CTX_check_private_key(tls_.native_handle()) != 1)
+        throw std::runtime_error("TLS key and certificate do not match");
+    initialize_accounts(config_.accounts_db);
+    tcp::endpoint endpoint(asio::ip::make_address_v4(config_.ip), config_.port);
+    acceptor_.open(endpoint.protocol());
+    acceptor_.set_option(tcp::acceptor::reuse_address(true));
+    acceptor_.bind(endpoint);
+    acceptor_.listen();
+}
+
+void Server::start() {
+    record(Level::info, "server_ready", {{"ip",config_.ip},{"port",config_.port},
+                                        {"max_connections",config_.max_connections}});
+    accept();
+}
+
+void Server::accept() {
+    acceptor_.async_accept([this](asio::error_code ec, tcp::socket socket) {
+        if (!acceptor_.is_open()) return;
+        if (ec) {
+            record(Level::error, "accept_failed", {{"reason",ec.message()}});
+            retry_.expires_after(1s);
+            retry_.async_wait([this](asio::error_code err) { if (!err) accept(); });
+            return;
+        }
+        if (clients_.size() < config_.max_connections) {
+            auto session = std::make_shared<Session>(*this, std::move(socket), tls_, ++next_id_);
+            clients_.emplace(next_id_, session);
+            session->start();
+        } else {
+            record(Level::warn, "connection_limit");
+        }
+        accept();
+    });
+}
+
+void Server::stop() {
+    if (!acceptor_.is_open()) return;
+    record(Level::info, "server_stopping", {{"connections",clients_.size()}});
+    acceptor_.close();
+    retry_.cancel();
+    while (!clients_.empty()) {
+        auto client = clients_.begin()->second;
+        client->close("server_shutdown");
+    }
+}
+
+void Server::remove(std::uint64_t id, const std::string& user) {
+    auto pos = online_.find(user);
+    if (pos != online_.end() && pos->second == id) online_.erase(pos);
+    clients_.erase(id);
+}
+
+bool Server::mark_online(const std::string& user, std::uint64_t id) {
+    return online_.emplace(user, id).second;
+}
+
+std::shared_ptr<Session> Server::lookup(const std::string& user) {
+    auto it = online_.find(user);
+    if (it == online_.end()) return nullptr;
+    return clients_.at(it->second);
+}
+
+void Server::auth(std::shared_ptr<Session> session, bool registering, std::string user, std::string password) {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= window_end_) {
+        attempts_.clear();
+        window_end_ = now + 1min;
+    }
+    auto it = attempts_.find(session->peer());
+    if (it == attempts_.end() && attempts_.size() < 4096)
+        it = attempts_.emplace(session->peer(), 0).first;
+    if (it == attempts_.end() || it->second >= 30 || auth_jobs_ >= 8) {
+        session->auth_result(registering, user, "busy");
+        return;
+    }
+    ++it->second;
+    ++auth_jobs_;
+    // Connections may close while hashing. Only the event loop owns session and routing state.
+    asio::post(workers_, [this, weak = std::weak_ptr<Session>(session), registering,
+                          user = std::move(user), password = std::move(password)] {
+        std::string result;
+        try {
+            switch (authenticate(config_.accounts_db, registering, user, password)) {
+                case AuthResult::ok: result = "ok"; break;
+                case AuthResult::exists: result = "name_taken"; break;
+                case AuthResult::invalid: result = "invalid_credentials"; break;
+            }
+        } catch (const std::exception& e) {
+            record(Level::error, "account_store_error", {{"reason",e.what()}});
+            result = "unavailable";
+        }
+        asio::post(io_, [this, weak, registering, user, result] {
+            --auth_jobs_;
+            if (auto client = weak.lock()) client->auth_result(registering, user, result);
+        });
+    });
+}

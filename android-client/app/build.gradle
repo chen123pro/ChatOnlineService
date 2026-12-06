@@ -1,0 +1,16 @@
+plugins {
+    id 'com.android.application' version '9.3.2'
+}
+
+android {
+    namespace = "org.chatonline.client"
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "org.chatonline.client"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1"
+    }
+}
+
