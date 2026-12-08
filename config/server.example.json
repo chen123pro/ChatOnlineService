@@ -1,6 +1,6 @@
 {
-  "listen_ip": "<服务器实际网卡IPv4>",
-  "listen_port": 9000,
+  "listen_ip": "10.1.0.4",
+  "listen_port": 8888,
   "tls_certificate": "/etc/chat-online/fullchain.pem",
   "tls_private_key": "/etc/chat-online/private.key",
   "accounts_db": "/var/lib/chat-online/accounts.sqlite3",
