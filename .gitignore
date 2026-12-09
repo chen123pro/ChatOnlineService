@@ -43,6 +43,9 @@
 [Bb]uild-*/
 cmake-build-*/
 
+# Local runtime configuration, certificates, database and logs
+/run/
+
 # CMake generated files
 CMakeFiles/
 CMakeCache.txt

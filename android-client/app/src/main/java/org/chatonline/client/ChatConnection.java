@@ -6,13 +6,16 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.ConnectException;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
@@ -49,9 +52,17 @@ final class ChatConnection implements AutoCloseable {
                 listener.connected();
                 new Thread(() -> read(secure), "chat-reader").start();
             } catch (Exception e) {
-                finish("连接失败，请检查服务器地址、端口和证书");
+                finish(connectionError(e));
             }
         });
+    }
+
+    private static String connectionError(Exception error) {
+        if (error instanceof SocketTimeoutException) return "连接超时，请检查公网 IP、端口和防火墙";
+        if (error instanceof ConnectException) return "端口不可达，请检查公网 IP、端口和云防火墙";
+        if (error instanceof SSLHandshakeException) return "TLS 握手失败，请检查证书是否信任且 IP 在 SAN 中";
+        if (error instanceof java.net.UnknownHostException) return "服务器地址无法解析";
+        return "连接失败：" + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
     }
 
     void send(JSONObject frame) {

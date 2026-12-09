@@ -36,7 +36,12 @@ void Session::deadline(std::chrono::seconds duration) {
 void Session::start() {
     deadline(10s);
     stream_.async_handshake(asio::ssl::stream_base::server, [self = shared_from_this()](asio::error_code ec) {
-        if (ec) { self->close("tls_handshake_failed"); return; }
+        if (ec) {
+            record(Level::warn, "tls_handshake_failed", { {"conn",self->id_}, {"peer",self->peer_},
+                                                            {"reason",ec.message()} });
+            self->close("tls_handshake_failed");
+            return;
+        }
         record(Level::info, "connected", {{"conn",self->id_},{"peer",self->peer_}});
         self->read();
     });

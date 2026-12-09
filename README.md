@@ -11,6 +11,7 @@ ChatOnlineService 是一个用 C++ 从零开发的即时通讯服务端程序，
 | 在 Windows 开发 Android 客户端 | 用 Android Studio 打开 [android-client](android-client/)，构建 APK；不需要在 Windows 安装服务端 |
 | 在 Linux 编译、测试并部署 | [Linux 部署与验收](docs/linux-deployment.md)：CMake、GoogleTest、TLS 集成测试、systemd 和 journal 日志 |
 | 配置真实 IP 和端口 | 复制 [配置模板](config/server.example.json)，填写服务器网卡 IPv4、监听端口、证书和数据库路径 |
+| Android 客户端连接与排障 | [客户端使用教程](docs/client-usage.md)：公网地址、TLS 证书、安装和日志判断 |
 | 接入其他客户端 | [协议 v1](docs/protocol.md)：请求、推送事件、错误码以及“进入发送队列”的语义 |
 
 ## 第一条消息如何送达
