@@ -56,6 +56,49 @@ M1 和 M2 已有实现和自动化用例，目标机部署后可按下表复验�
 
 当前优先保证**消息发给正确的人、在线状态与实际连接一致**，不以“百万并发”为验收指标。音视频通话等富媒体能力不在当前范围，文件传输也不作为首版聊天链路的前置条件。
 
+## Git 提交规范
+
+本仓库采用 Conventional Commits。标题说明**改了什么**，正文必须写清**提交原因、影响范围和自测结果**。互不相关的改动应分开提交。
+
+### 标题
+
+格式为 `type(scope): subject`。`type` 使用小写；`scope` 建议填写受影响的模块（如 `android`、`server`、`protocol`、`deploy`），没有合适的模块时可省略。`subject` 用一句话描述具体改动，避免只写 `update` 或 `fix bug`。
+
+| 类型 | 何时使用 | 标题示例 |
+| --- | --- | --- |
+| `feat` | 新增功能 | `feat(android): add native chat interface` |
+| `fix` | 修复错误或行为回归 | `fix(android): retain the draft when sending fails` |
+| `docs` | 仅修改文档 | `docs(repo): document commit message conventions` |
+| `refactor` | 重构代码，不改变对外行为 | `refactor(server): simplify session lifecycle` |
+| `test` | 仅增加或调整测试 | `test(protocol): cover offline recipients` |
+| `build` | 修改依赖或构建流程 | `build(android): update the Gradle wrapper` |
+| `ci` | 修改 CI 配置或流水线 | `ci(server): run integration tests on Linux` |
+| `chore` | 不改变功能的仓库维护，不用来代替 `fix` | `chore(repo): ignore local editor files` |
+
+如有不兼容变更，在冒号前加 `!`（例如 `feat(protocol)!: ...`），并在末尾添加 `BREAKING CHANGE:`，说明受影响的调用方和迁移方法。
+
+### 正文模板
+
+标题与正文之间留一个空行，正文包含以下三项：
+
+```text
+type(scope): subject
+
+提交原因：说明原有问题或需求，以及为什么要改。
+影响范围：说明受影响的模块和行为；如涉及协议、数据、部署或兼容性，写明影响。
+自测：写明实际执行的命令或验证场景及结果；未测或只测了一部分时，说明原因和未覆盖项。
+```
+
+完整示例：
+
+```text
+feat(android): add native chat interface for v0.2
+
+提交原因：首版将连接、登录和私聊放在同一页，无法按联系人查看消息和未读数。
+影响范围：Android 连接、注册登录、会话列表和私聊界面，以及使用文档；服务端和协议 v1 不变。
+自测：Debug APK 构建和签名验证通过，Lint 无错误；Android 16 模拟器连接本地 TLS 测试服务，验证注册、登录、消息收发、未读和离线草稿保留。未做真机和实际服务器联调。
+```
+
 ## 设计参考
 
 | 参考项目 | 借鉴点 |
