@@ -6,26 +6,36 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.ProviderException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -33,6 +43,8 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 import org.json.JSONException;
@@ -44,9 +56,10 @@ public final class ChatActivity extends Activity {
     private static final int MAX_MESSAGES = 80;
     private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{1,32}");
     private static final Pattern IPV4 = Pattern.compile("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}");
+    private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
     private enum Screen { CONNECT, AUTH, INBOX, CHAT }
-    private enum Request { REGISTER, LOGIN, SEND }
+    private enum Request { REGISTER, LOGIN, SEND, CHANGE_PASSWORD }
 
     private static final class Message {
         final String text;
@@ -72,26 +85,31 @@ public final class ChatActivity extends Activity {
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
     private ChatUi ui;
     private SharedPreferences settings;
+    private RememberedLogin rememberedLogin;
+    private RememberedLogin.Entry remembered;
     private LinearLayout page, inbox, messages;
     private ScrollView messageScroll;
     private EditText host, port, username, password, composer;
+    private CheckBox rememberPassword;
     private Button primary, secondary, send;
     private TextView notice, chatNotice;
     private Screen screen;
     private OnBackInvokedCallback backCallback;
     private AlertDialog activeDialog;
+    private PasswordChange passwordChange;
     private Conversation selected, pendingThread;
     private ChatConnection connection;
     private Request pending;
     private int generation;
     private String address, endpointPort, account = "", token = "", pendingText = "";
     private String entryMessage = "";
-    private boolean entryError, signingUp;
+    private boolean entryError, signingUp, rememberAccount;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         ui = new ChatUi(this);
         settings = getSharedPreferences("server", MODE_PRIVATE);
+        rememberedLogin = new RememberedLogin(this);
         address = settings.getString("address", "");
         endpointPort = settings.getString("port", "8888");
 
@@ -118,6 +136,7 @@ public final class ChatActivity extends Activity {
         page.removeAllViews();
         page.requestFocus();
         host = port = username = password = composer = null;
+        rememberPassword = null;
         primary = secondary = send = null;
         notice = chatNotice = null;
         inbox = messages = null;
@@ -146,11 +165,21 @@ public final class ChatActivity extends Activity {
 
         LinearLayout hero = ui.column();
         hero.setBackground(ui.rounded(FOREST, 26, 0));
-        ui.pad(hero, 22, 22, 22, 24);
-        hero.addView(ui.mark(), new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
-        ui.add(hero, ui.text("ChatOnline", 35, WHITE, true), 15);
-        String description = auth ? "TLS 已连接 · " + address + ":" + endpointPort : "通过 TLS 连接你的聊天服务器";
-        ui.add(hero, ui.text(description, 14, HINT, false), 5);
+        if (auth) {
+            ui.pad(hero, 18, 16, 18, 16);
+            LinearLayout brand = ui.row();
+            brand.addView(ui.mark(), new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
+            LinearLayout.LayoutParams nameSize = new LinearLayout.LayoutParams(0, -2, 1);
+            nameSize.leftMargin = ui.dp(10);
+            brand.addView(ui.text("ChatOnline", 24, WHITE, true), nameSize);
+            ui.add(hero, brand, 0);
+            ui.add(hero, ui.text("TLS 已连接 · " + endpoint(), 14, HINT, false), 6);
+        } else {
+            ui.pad(hero, 22, 22, 22, 24);
+            hero.addView(ui.mark(), new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+            ui.add(hero, ui.text("ChatOnline", 35, WHITE, true), 15);
+            ui.add(hero, ui.text("通过 TLS 连接你的聊天服务器", 14, HINT, false), 5);
+        }
         ui.add(content, hero, 0);
 
         LinearLayout card = ui.column();
@@ -164,9 +193,8 @@ public final class ChatActivity extends Activity {
             username = ui.input("字母、数字或下划线", USER_INPUT);
             username.setText(account);
             field(card, "用户名", username, 16);
-            password = ui.input("12–128 个 UTF-8 字节", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            if (Build.VERSION.SDK_INT >= 26) password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-            field(card, "密码", password, 12);
+            password = passwordField(card, "密码", 12);
+            if (!signingUp) buildRememberOption(card);
             primary = ui.button(signingUp ? "注册" : "登录", true, v -> authenticate());
             secondary = ui.button(signingUp ? "返回登录" : "创建账户", false, v -> switchAuth());
             nextField(username, password);
@@ -195,11 +223,70 @@ public final class ChatActivity extends Activity {
     }
 
     private void field(LinearLayout card, String name, EditText input, int top) {
+        field(card, name, input, input, top);
+    }
+
+    private void field(LinearLayout card, String name, EditText input, View control, int top) {
         input.setId(View.generateViewId());
         TextView label = ui.text(name, 14, INK, true);
         label.setLabelFor(input.getId());
         ui.add(card, label, top);
-        ui.add(card, input, 5);
+        ui.add(card, control, 5);
+    }
+
+    private EditText passwordField(LinearLayout card, String name, int top) {
+        EditText input = ui.input("12–128 个 UTF-8 字节", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        if (Build.VERSION.SDK_INT >= 26) input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        LinearLayout row = ui.row();
+        row.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+        Button toggle = ui.button("显示", false, null);
+        toggle.setContentDescription("显示" + name);
+        toggle.setOnClickListener(v -> {
+            boolean reveal = input.getTransformationMethod() != null;
+            int start = input.getSelectionStart();
+            int end = input.getSelectionEnd();
+            input.setTransformationMethod(reveal ? null : PasswordTransformationMethod.getInstance());
+            if (start >= 0 && end >= 0) input.setSelection(start, end);
+            String action = reveal ? "隐藏" : "显示";
+            toggle.setText(action);
+            toggle.setContentDescription(action + name);
+        });
+        LinearLayout.LayoutParams buttonSize = new LinearLayout.LayoutParams(-2, -2);
+        buttonSize.leftMargin = ui.dp(8);
+        row.addView(toggle, buttonSize);
+        field(card, name, input, row, top);
+        return input;
+    }
+
+    private void buildRememberOption(LinearLayout card) {
+        boolean prefill = remembered != null && remembered.username.equals(account);
+        if (prefill) password.setText(remembered.password);
+        EditText input = password;
+        username.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+            public void onTextChanged(CharSequence text, int start, int before, int count) { }
+            public void afterTextChanged(Editable text) {
+                if (remembered != null && !remembered.username.contentEquals(text)
+                        && remembered.password.equals(value(input))) input.setText("");
+            }
+        });
+        rememberPassword = new CheckBox(this);
+        rememberPassword.setText("记住密码（仅此设备）");
+        rememberPassword.setTextColor(INK);
+        rememberPassword.setButtonTintList(ColorStateList.valueOf(FOREST));
+        rememberPassword.setMinHeight(ui.dp(48));
+        rememberPassword.setSaveEnabled(false);
+        rememberPassword.setChecked(prefill);
+        rememberPassword.setOnCheckedChangeListener((button, checked) -> {
+            if (checked || remembered == null) return;
+            remembered = null;
+            String endpoint = endpoint();
+            int current = generation;
+            CREDENTIAL_IO.execute(() -> {
+                if (!rememberedLogin.forget(endpoint)) credentialNotice(current, "无法清除已记住的密码");
+            });
+        });
+        ui.add(card, rememberPassword, 4);
     }
 
     private static void nextField(EditText current, EditText next) {
@@ -244,6 +331,7 @@ public final class ChatActivity extends Activity {
             ui.enabled(secondary, ready);
             username.setEnabled(ready);
             password.setEnabled(ready);
+            if (rememberPassword != null) rememberPassword.setEnabled(ready);
         }
     }
 
@@ -342,11 +430,109 @@ public final class ChatActivity extends Activity {
     private void showAccount() {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("当前账户")
                 .setMessage(account + "\n" + address + ":" + endpointPort)
+                .setNeutralButton("修改密码", (window, which) -> new PasswordChange().show())
                 .setNegativeButton("返回", null)
                 .setPositiveButton("退出登录", (window, which) -> {
                     if (connection != null) connection.close();
                 }).create();
         showDialog(dialog);
+    }
+
+    private final class PasswordChange {
+        private final AlertDialog dialog;
+        private final EditText current, replacement, confirm;
+        private final TextView status;
+
+        PasswordChange() {
+            LinearLayout form = ui.column();
+            ui.pad(form, 22, 0, 22, 8);
+            current = passwordField(form, "当前密码", 12);
+            replacement = passwordField(form, "新密码", 12);
+            confirm = passwordField(form, "确认新密码", 12);
+            nextField(current, replacement);
+            nextField(replacement, confirm);
+            submitOnDone(confirm, this::submit);
+            status = feedback();
+            status.setVisibility(View.GONE);
+            ui.add(form, status, 8);
+            ScrollView scroll = new ScrollView(ChatActivity.this);
+            scroll.addView(form);
+            dialog = new AlertDialog.Builder(ChatActivity.this).setTitle("修改密码").setView(scroll)
+                    .setNegativeButton("取消", null).setPositiveButton("保存新密码", null).create();
+        }
+
+        void show() {
+            if (connection == null || token.isEmpty()) return;
+            passwordChange = this;
+            showDialog(dialog);
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> submit());
+        }
+
+        private void submit() {
+            if (connection == null) return;
+            if (pending != null) {
+                if (pending != Request.CHANGE_PASSWORD) feedback(status, "请等待当前请求完成", true);
+                return;
+            }
+            String oldPassword = value(current);
+            String newPassword = value(replacement);
+            if (!validPassword(oldPassword) || !validPassword(newPassword)) {
+                feedback(status, "当前密码和新密码须为 12–128 个 UTF-8 字节", true);
+                return;
+            }
+            if (oldPassword.equals(newPassword)) {
+                feedback(status, "新密码应与当前密码不同", true);
+                return;
+            }
+            if (!newPassword.equals(value(confirm))) {
+                feedback(status, "两次输入的新密码不一致", true);
+                return;
+            }
+            try {
+                connection.send(json("op", "change_password", "token", token,
+                        "current_password", oldPassword, "new_password", newPassword));
+                pending = Request.CHANGE_PASSWORD;
+                setWaiting(true);
+                getSystemService(InputMethodManager.class).hideSoftInputFromWindow(confirm.getWindowToken(), 0);
+                feedback(status, "正在修改密码…", false);
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                feedback(status, e.getMessage(), true);
+            }
+        }
+
+        private void setWaiting(boolean waiting) {
+            dialog.setCancelable(!waiting);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!waiting);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(!waiting);
+            current.setEnabled(!waiting);
+            replacement.setEnabled(!waiting);
+            confirm.setEnabled(!waiting);
+        }
+
+        void complete(String result) {
+            if ("ok".equals(result)) {
+                if (rememberAccount) saveRemembered(value(replacement), true);
+                dialog.dismiss();
+                Toast.makeText(ChatActivity.this, "密码已修改", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            setWaiting(false);
+            String message;
+            switch (result) {
+                case "invalid_credentials": message = "当前密码不正确"; break;
+                case "invalid_request": message = "服务器未接受修改密码请求，请确认服务端已更新"; break;
+                default: message = statusText(result);
+            }
+            feedback(status, message, true);
+        }
+
+        void clear() {
+            current.setText("");
+            replacement.setText("");
+            confirm.setText("");
+        }
     }
 
     private void newConversation() {
@@ -374,6 +560,10 @@ public final class ChatActivity extends Activity {
         activeDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (activeDialog == dialog) activeDialog = null;
+            if (passwordChange != null && passwordChange.dialog == dialog) {
+                passwordChange.clear();
+                passwordChange = null;
+            }
         });
         dialog.show();
     }
@@ -545,6 +735,7 @@ public final class ChatActivity extends Activity {
             entryStatus("请输入有效的 IPv4 地址和 1–65535 之间的端口", true);
             return;
         }
+        endpointPort = Integer.toString(number);
         hideKeyboard();
         int current = ++generation;
         connection = new ChatConnection(new ChatConnection.Listener() {
@@ -555,9 +746,7 @@ public final class ChatActivity extends Activity {
             @Override public void connected() {
                 update(() -> {
                     settings.edit().putString("address", address).putString("port", endpointPort).apply();
-                    entryMessage = "";
-                    signingUp = false;
-                    show(Screen.AUTH);
+                    loadRemembered(current);
                 });
             }
 
@@ -567,6 +756,50 @@ public final class ChatActivity extends Activity {
         });
         connection.connect(address, number);
         entryStatus("正在建立 TLS 连接…", false);
+    }
+
+    private void loadRemembered(int generationAtConnect) {
+        String endpoint = endpoint();
+        CREDENTIAL_IO.execute(() -> {
+            try {
+                RememberedLogin.Entry saved = rememberedLogin.read(endpoint);
+                runOnUiThread(() -> openLogin(generationAtConnect, saved, ""));
+            } catch (IOException | GeneralSecurityException | ProviderException e) {
+                runOnUiThread(() -> openLogin(generationAtConnect, null, "无法读取已记住的密码，请手动输入"));
+            }
+        });
+    }
+
+    private void openLogin(int generationAtConnect, RememberedLogin.Entry saved, String message) {
+        if (generationAtConnect != generation) return;
+        remembered = saved;
+        account = saved == null ? "" : saved.username;
+        entryMessage = message;
+        entryError = !message.isEmpty();
+        signingUp = false;
+        show(Screen.AUTH);
+    }
+
+    private String endpoint() { return address + ":" + endpointPort; }
+
+    private void saveRemembered(String secret, boolean rotating) {
+        String endpoint = endpoint();
+        String user = account;
+        int current = generation;
+        CREDENTIAL_IO.execute(() -> {
+            try {
+                rememberedLogin.save(endpoint, user, secret);
+            } catch (IOException | GeneralSecurityException | ProviderException e) {
+                if (rotating) rememberedLogin.forget(endpoint);
+                credentialNotice(current, "无法记住" + (rotating ? "新密码" : "密码"));
+            }
+        });
+    }
+
+    private void credentialNotice(int current, String text) {
+        runOnUiThread(() -> {
+            if (current == generation) Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+        });
     }
 
     private static boolean validAddress(String ip) {
@@ -581,12 +814,11 @@ public final class ChatActivity extends Activity {
         if (connection == null || pending != null || screen != Screen.AUTH) return;
         account = value(username).trim();
         String secret = value(password);
-        int bytes = byteLength(secret);
         if (!USERNAME.matcher(account).matches()) {
             entryStatus("用户名限 1–32 个字母、数字或下划线", true);
             return;
         }
-        if (bytes < 12 || bytes > 128) {
+        if (!validPassword(secret)) {
             entryStatus("密码长度须为 12–128 个 UTF-8 字节", true);
             return;
         }
@@ -649,12 +881,18 @@ public final class ChatActivity extends Activity {
                 String sessionToken = frame.optString("token");
                 if ("ok".equals(status) && !sessionToken.isEmpty()) {
                     token = sessionToken;
+                    rememberAccount = rememberPassword.isChecked();
+                    if (rememberAccount) saveRemembered(value(password), false);
+                    remembered = null;
                     password.setText("");
                     show(Screen.INBOX);
                 } else entryStatus(statusText(status), true);
                 break;
             case SEND:
                 completeSend(status);
+                break;
+            case CHANGE_PASSWORD:
+                if (passwordChange != null) passwordChange.complete(status);
                 break;
         }
     }
@@ -692,6 +930,7 @@ public final class ChatActivity extends Activity {
 
     private void finishSession(String reason) {
         ++generation;
+        boolean changeUnconfirmed = pending == Request.CHANGE_PASSWORD;
         if (activeDialog != null) activeDialog.dismiss();
         hideKeyboard();
         connection = null;
@@ -700,10 +939,12 @@ public final class ChatActivity extends Activity {
         pendingText = "";
         token = "";
         account = "";
+        remembered = null;
+        rememberAccount = false;
         if (password != null) password.setText("");
         selected = null;
         conversations.clear();
-        entryMessage = reason;
+        entryMessage = changeUnconfirmed ? reason + "，无法确认密码是否已修改" : reason;
         entryError = !"已断开".equals(reason);
         show(Screen.CONNECT);
     }
@@ -732,6 +973,11 @@ public final class ChatActivity extends Activity {
     private static String value(EditText input) { return input.getText().toString(); }
 
     private static int byteLength(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
+
+    private static boolean validPassword(String value) {
+        int bytes = byteLength(value);
+        return bytes >= 12 && bytes <= 128;
+    }
 
     private static JSONObject json(String... pairs) {
         JSONObject request = new JSONObject();

@@ -6,20 +6,23 @@
 | --- | --- | --- |
 | `register` | `user`、`password` | `{"status":"ok"}`，随后另行登录 |
 | `login` | `user`、`password` | `{"status":"ok","token":"…"}` |
+| `change_password` | `token`、`current_password`、`new_password` | `{"status":"ok"}` |
 | `send` | `token`、`to`、`text` | `{"status":"queued"}` |
 | `ping` | `token` | `{"status":"ok"}` |
 
 例如登录请求为 `{"op":"login","user":"alice","password":"<password>"}`。用户名区分大小写，限 1–32 个 ASCII 字母、数字或下划线；密码限 12–128 个 UTF-8 字节，正文限 1–4096 个 UTF-8 字节。token 是服务端随机生成的 256 位值，仅当前连接有效。每个账号同时允许一个已登录连接。
+
+`change_password` 只修改当前已登录账号，必须验证当前密码，新旧密码不能相同。修改成功后当前连接和 token 继续有效；后续登录必须使用新密码。兼容原有账号数据库和旧客户端；旧服务端不识别该操作并返回 `invalid_request`。
 
 收件人在同一连接上异步收到 `{"event":"message","from":"alice","text":"你好"}`。带 `event` 的帧不是请求响应；服务端按连接内请求顺序返回带 `status` 的响应。发送方的 `queued` 仅表示进入了在线收件人的内存发送队列，不代表客户端已读、已确认或已持久化。断线后不自动重放。
 
 | 状态 | 含义 |
 | --- | --- |
 | `invalid_request` | 请求格式、操作或字段不合法 |
-| `name_taken` / `invalid_credentials` | 用户名已注册 / 登录凭据不正确 |
+| `name_taken` / `invalid_credentials` | 用户名已注册 / 登录凭据或修改密码时的当前密码不正确 |
 | `already_online` / `already_authenticated` | 账号在另一连接登录 / 本连接已登录 |
 | `unauthorized` | 未登录、token 错误或不属于当前连接 |
 | `offline` / `recipient_unavailable` | 无在线收件人 / 对方发送队列无法接受消息 |
 | `busy` / `unavailable` | 鉴权限流或队列已满 / 账户存储不可用 |
 
-握手期限 10 秒，未登录连接读帧期限 30 秒，已登录连接为 5 分钟；有保活需求的客户端可主动发送带 token 的 ping。超过帧上限或积压超过 64 KiB 的连接会关闭。鉴权在两条工作线程处理，全局最多八项执行或等待；每个来源 IP 每分钟最多受理 30 次注册或登录。
+握手期限 10 秒，未登录连接读帧期限 30 秒，已登录连接为 5 分钟；有保活需求的客户端可主动发送带 token 的 ping。超过帧上限或积压超过 64 KiB 的连接会关闭。鉴权在两条工作线程处理，全局最多八项执行或等待；每个来源 IP 每分钟最多受理 30 次注册、登录或修改密码请求。

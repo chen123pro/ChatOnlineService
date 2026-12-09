@@ -136,6 +136,39 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue({"server_ready", "server_stopped", "message_queued", "login", "authorization_denied"}
                         <= {e["event"] for e in events})
 
+    def test_change_password(self):
+        replacement = "new-integration-password"
+        credentials = dict(current_password=PASSWORD, new_password=replacement)
+        with self.server(), contextlib.ExitStack() as clients:
+            alice = Client(self.address, self.tls)
+            clients.callback(alice.close)
+            bob = Client(self.address, self.tls)
+            clients.callback(bob.close)
+            for client, user in [(alice, "alice"), (bob, "bob")]:
+                self.assertEqual(client.call(op="register", user=user, password=PASSWORD)["status"], "ok")
+            token = alice.call(op="login", user="alice", password=PASSWORD)["token"]
+            self.assertEqual(bob.call(op="change_password", token=token, **credentials)["status"], "unauthorized")
+            self.assertEqual(alice.call(op="change_password", token=token, current_password="wrong password",
+                                        new_password=replacement)["status"], "invalid_credentials")
+            for invalid in ("short", PASSWORD):
+                self.assertEqual(alice.call(op="change_password", token=token, current_password=PASSWORD,
+                                            new_password=invalid)["status"], "invalid_request")
+            self.assertEqual(alice.call(op="change_password", token=token, user="bob", **credentials)["status"], "ok")
+            self.assertEqual(alice.call(op="ping", token=token)["status"], "ok")
+            self.assertIn("token", bob.call(op="login", user="bob", password=PASSWORD))
+
+        with self.server():
+            alice = Client(self.address, self.tls)
+            try:
+                self.assertEqual(alice.call(op="login", user="alice", password=PASSWORD)["status"],
+                                 "invalid_credentials")
+                self.assertIn("token", alice.call(op="login", user="alice", password=replacement))
+            finally:
+                alice.close()
+        logs = (self.path / "events").read_text()
+        for secret in [PASSWORD, replacement, token]:
+            self.assertNotIn(secret, logs)
+
     def test_invalid_config(self):
         for key, value in [("listen_ip","0.0.0.0"), ("listen_ip","127.0.0.1"), ("listen_port",0),
                            ("listen_port",65536), ("tls_private_key","missing.pem")]:

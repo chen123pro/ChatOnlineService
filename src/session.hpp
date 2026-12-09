@@ -12,7 +12,7 @@ public:
     Session(Server& server, asio::ip::tcp::socket socket, asio::ssl::context& tls, std::uint64_t id);
     void start();
     void close(const char* reason);
-    void auth_result(bool registering, const std::string& user, const std::string& result);
+    void auth_result(AccountAction action, const std::string& user, const std::string& result);
     const std::string& peer() const { return peer_; }
 private:
     using Json = nlohmann::json;

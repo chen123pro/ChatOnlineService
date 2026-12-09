@@ -17,6 +17,7 @@ bool valid_user(const std::string& user) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     });
 }
+bool valid_password(const std::string& password) { return password.size() >= 12 && password.size() <= 128; }
 }
 
 Session::Session(Server& server, asio::ip::tcp::socket socket, asio::ssl::context& tls, std::uint64_t id)
@@ -88,14 +89,15 @@ void Session::request(const json& doc) {
         if (!user_.empty()) { reply("already_authenticated"); return; }
         auto user = field(doc,"user");
         auto password = field(doc,"password");
-        if (!valid_user(user) || password.size() < 12 || password.size() > 128) {
+        if (!valid_user(user) || !valid_password(password)) {
             reply("invalid_request");
             return;
         }
-        server_.auth(shared_from_this(), op == "register", std::move(user), std::move(password));
+        auto action = op == "register" ? AccountAction::register_user : AccountAction::login;
+        server_.auth(shared_from_this(), action, std::move(user), std::move(password));
         return; // Resume reading after authentication completes, preserving request order.
     }
-    if (op != "send" && op != "ping") { reply("invalid_request"); return; }
+    if (op != "send" && op != "ping" && op != "change_password") { reply("invalid_request"); return; }
     auto supplied = field(doc, "token");
     if (user_.empty() || supplied.size() != token_.size()
         || CRYPTO_memcmp(supplied.data(), token_.data(), token_.size()) != 0) {
@@ -104,6 +106,17 @@ void Session::request(const json& doc) {
         return;
     }
     if (op == "ping") { reply("ok"); return; }
+    if (op == "change_password") {
+        auto current = field(doc, "current_password");
+        auto replacement = field(doc, "new_password");
+        if (!valid_password(current) || !valid_password(replacement) || current == replacement) {
+            reply("invalid_request");
+            return;
+        }
+        server_.auth(shared_from_this(), AccountAction::change_password, user_,
+                     std::move(current), std::move(replacement));
+        return;
+    }
     auto to = field(doc, "to");
     auto text = field(doc, "text");
     if (!valid_user(to) || text.empty() || text.size() > 4096) { reply("invalid_request"); return; }
@@ -121,8 +134,14 @@ void Session::request(const json& doc) {
     reply("queued");
 }
 
-void Session::auth_result(bool registering, const std::string& user, const std::string& result) {
+void Session::auth_result(AccountAction action, const std::string& user, const std::string& result) {
     if (closed_) return;
+    if (action == AccountAction::change_password) {
+        record(result == "ok" ? Level::info : Level::warn, "change_password", {{"conn",id_},{"result",result}});
+        reply(result);
+        return;
+    }
+    const bool registering = action == AccountAction::register_user;
     std::string status = result;
     if (!registering && status == "ok") {
         auto token = create_token();

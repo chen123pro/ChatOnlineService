@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -15,6 +16,8 @@ using Stmt = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 using Salt = std::array<unsigned char, 16>;
 using Digest = std::array<unsigned char, 32>;
 constexpr int iterations = 600000;
+
+struct Credential { Salt salt; Digest hash; int rounds; };
 
 Db connect(const std::string& path, int flags) {
     sqlite3* raw = nullptr;
@@ -43,6 +46,48 @@ Digest derive(const std::string& password, const Salt& salt, int rounds) {
         throw std::runtime_error("password hashing failed");
     return hash;
 }
+
+Credential new_credential(const std::string& password) {
+    Salt salt{};
+    random_bytes(salt.data(), salt.size());
+    return {salt, derive(password, salt, iterations), iterations};
+}
+
+std::optional<Credential> load_credential(sqlite3* db, const std::string& user) {
+    auto stmt = prepare(db, "SELECT salt,hash,rounds FROM accounts WHERE name=?");
+    auto* s = stmt.get();
+    sqlite3_bind_text(s, 1, user.c_str(), -1, SQLITE_STATIC);
+    Credential credential{};
+    const int rc = sqlite3_step(s);
+    if (rc == SQLITE_DONE) return std::nullopt;
+    if (rc != SQLITE_ROW || sqlite3_column_bytes(s, 0) != static_cast<int>(credential.salt.size())
+        || sqlite3_column_bytes(s, 1) != static_cast<int>(credential.hash.size()))
+        throw std::runtime_error("account data unavailable");
+    std::copy_n(static_cast<const unsigned char*>(sqlite3_column_blob(s, 0)),
+                credential.salt.size(), credential.salt.begin());
+    std::copy_n(static_cast<const unsigned char*>(sqlite3_column_blob(s, 1)),
+                credential.hash.size(), credential.hash.begin());
+    credential.rounds = sqlite3_column_int(s, 2);
+    if (credential.rounds <= 0 || credential.rounds > 5000000)
+        throw std::runtime_error("invalid account hash parameters");
+    return credential;
+}
+
+bool verifies(const std::optional<Credential>& credential, const std::string& password) {
+    if (!credential) {
+        derive(password, Salt{}, iterations); // Avoid a cheap missing-user timing path.
+        return false;
+    }
+    auto actual = derive(password, credential->salt, credential->rounds);
+    return CRYPTO_memcmp(actual.data(), credential->hash.data(), actual.size()) == 0;
+}
+
+void bind_credential(sqlite3_stmt* stmt, int first, const Credential& credential) {
+    if (sqlite3_bind_blob(stmt, first, credential.salt.data(), credential.salt.size(), SQLITE_TRANSIENT) != SQLITE_OK
+        || sqlite3_bind_blob(stmt, first + 1, credential.hash.data(), credential.hash.size(), SQLITE_TRANSIENT) != SQLITE_OK
+        || sqlite3_bind_int(stmt, first + 2, credential.rounds) != SQLITE_OK)
+        throw std::runtime_error("account parameters unavailable");
+}
 }
 
 void initialize_accounts(const std::string& path) {
@@ -56,36 +101,33 @@ void initialize_accounts(const std::string& path) {
 AuthResult authenticate(const std::string& path, bool registering, const std::string& user,
                         const std::string& password) {
     auto db = connect(path, SQLITE_OPEN_READWRITE);
-    auto stmt = prepare(db.get(), registering
-        ? "INSERT INTO accounts(name,salt,hash,rounds) VALUES(?,?,?,?)"
-        : "SELECT salt,hash,rounds FROM accounts WHERE name=?");
+    if (!registering) {
+        return verifies(load_credential(db.get(), user), password) ? AuthResult::ok : AuthResult::invalid;
+    }
+    auto stmt = prepare(db.get(), "INSERT INTO accounts(name,salt,hash,rounds) VALUES(?,?,?,?)");
     auto* s = stmt.get();
     sqlite3_bind_text(s, 1, user.c_str(), -1, SQLITE_STATIC);
-    Salt salt{};
-    if (registering) {
-        random_bytes(salt.data(), salt.size());
-        auto hash = derive(password, salt, iterations);
-        sqlite3_bind_blob(s, 2, salt.data(), salt.size(), SQLITE_TRANSIENT);
-        sqlite3_bind_blob(s, 3, hash.data(), hash.size(), SQLITE_TRANSIENT);
-        sqlite3_bind_int(s, 4, iterations);
-        const int rc = sqlite3_step(s);
-        if (rc == SQLITE_DONE) return AuthResult::ok;
-        if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return AuthResult::exists;
-        throw std::runtime_error("account write failed");
-    }
-    const int rc = sqlite3_step(s);
-    if (rc == SQLITE_DONE) {
-        derive(password, salt, iterations); // Avoid a cheap missing-user timing path.
-        return AuthResult::invalid;
-    }
-    if (rc != SQLITE_ROW || sqlite3_column_bytes(s, 0) != static_cast<int>(salt.size())
-        || sqlite3_column_bytes(s, 1) != 32) throw std::runtime_error("account data unavailable");
-    std::copy_n(static_cast<const unsigned char*>(sqlite3_column_blob(s, 0)), salt.size(), salt.begin());
-    const int rounds = sqlite3_column_int(s, 2);
-    if (rounds <= 0 || rounds > 5000000) throw std::runtime_error("invalid account hash parameters");
-    auto actual = derive(password, salt, rounds);
-    return CRYPTO_memcmp(actual.data(), sqlite3_column_blob(s, 1), actual.size()) == 0
-        ? AuthResult::ok : AuthResult::invalid;
+    bind_credential(s, 2, new_credential(password));
+    if (sqlite3_step(s) == SQLITE_DONE) return AuthResult::ok;
+    if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return AuthResult::exists;
+    throw std::runtime_error("account write failed");
+}
+
+AuthResult change_password(const std::string& path, const std::string& user,
+                           const std::string& current_password, const std::string& new_password) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto current = load_credential(db.get(), user);
+    if (!verifies(current, current_password)) return AuthResult::invalid;
+
+    // Compare against the credential we verified; never overwrite another successful rotation.
+    auto stmt = prepare(db.get(), "UPDATE accounts SET salt=?2,hash=?3,rounds=?4 "
+                                 "WHERE name=?1 AND salt=?5 AND hash=?6 AND rounds=?7");
+    auto* s = stmt.get();
+    sqlite3_bind_text(s, 1, user.c_str(), -1, SQLITE_STATIC);
+    bind_credential(s, 2, new_credential(new_password));
+    bind_credential(s, 5, *current);
+    if (sqlite3_step(s) != SQLITE_DONE) throw std::runtime_error("account update failed");
+    return sqlite3_changes(db.get()) == 1 ? AuthResult::ok : AuthResult::invalid;
 }
 
 std::string create_token() {

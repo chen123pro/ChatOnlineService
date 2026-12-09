@@ -76,7 +76,8 @@ std::shared_ptr<Session> Server::lookup(const std::string& user) {
     return clients_.at(it->second);
 }
 
-void Server::auth(std::shared_ptr<Session> session, bool registering, std::string user, std::string password) {
+void Server::auth(std::shared_ptr<Session> session, AccountAction action, std::string user,
+                  std::string password, std::string replacement) {
     auto now = std::chrono::steady_clock::now();
     if (now >= window_end_) {
         attempts_.clear();
@@ -86,17 +87,32 @@ void Server::auth(std::shared_ptr<Session> session, bool registering, std::strin
     if (it == attempts_.end() && attempts_.size() < 4096)
         it = attempts_.emplace(session->peer(), 0).first;
     if (it == attempts_.end() || it->second >= 30 || auth_jobs_ >= 8) {
-        session->auth_result(registering, user, "busy");
+        session->auth_result(action, user, "busy");
         return;
     }
     ++it->second;
+    auto& work = account_work_[user];
+    if (work.changing) {
+        session->auth_result(action, user, "busy");
+        return;
+    }
+    if (action == AccountAction::change_password) {
+        // A login verified before a rotation must not complete after it with the old password.
+        work.changing = true;
+        ++work.revision;
+    }
+    ++work.jobs;
     ++auth_jobs_;
     // Connections may close while hashing. Only the event loop owns session and routing state.
-    asio::post(workers_, [this, weak = std::weak_ptr<Session>(session), registering,
-                          user = std::move(user), password = std::move(password)] {
+    asio::post(workers_, [this, weak = std::weak_ptr<Session>(session), action, revision = work.revision,
+                          user = std::move(user), password = std::move(password),
+                          replacement = std::move(replacement)] {
         std::string result;
         try {
-            switch (authenticate(config_.accounts_db, registering, user, password)) {
+            auto outcome = action == AccountAction::change_password
+                ? change_password(config_.accounts_db, user, password, replacement)
+                : authenticate(config_.accounts_db, action == AccountAction::register_user, user, password);
+            switch (outcome) {
                 case AuthResult::ok: result = "ok"; break;
                 case AuthResult::exists: result = "name_taken"; break;
                 case AuthResult::invalid: result = "invalid_credentials"; break;
@@ -105,9 +121,13 @@ void Server::auth(std::shared_ptr<Session> session, bool registering, std::strin
             record(Level::error, "account_store_error", {{"reason",e.what()}});
             result = "unavailable";
         }
-        asio::post(io_, [this, weak, registering, user, result] {
+        asio::post(io_, [this, weak, action, revision, user, result = std::move(result)]() mutable {
             --auth_jobs_;
-            if (auto client = weak.lock()) client->auth_result(registering, user, result);
+            auto& work = account_work_.at(user);
+            if (action == AccountAction::change_password) work.changing = false;
+            if (action == AccountAction::login && revision != work.revision && result == "ok") result = "busy";
+            if (--work.jobs == 0) account_work_.erase(user);
+            if (auto client = weak.lock()) client->auth_result(action, user, result);
         });
     });
 }
