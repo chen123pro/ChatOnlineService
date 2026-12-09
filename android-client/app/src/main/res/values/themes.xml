@@ -1,0 +1,9 @@
+<resources>
+    <style name="ChatOnlineTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#173F33</item>
+        <item name="android:windowBackground">#F5F7F2</item>
+        <item name="android:statusBarColor">#F5F7F2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#173F33</item>
+    </style>
+</resources>
