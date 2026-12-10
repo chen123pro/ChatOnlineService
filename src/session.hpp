@@ -19,6 +19,7 @@ private:
     void deadline(std::chrono::seconds duration);
     void read();
     void request(const Json& doc);
+    void reply(const char* status);
     void reply(const std::string& status);
     void reply(const Json& response);
     bool enqueue(const Json& event);

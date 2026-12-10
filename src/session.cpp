@@ -92,6 +92,10 @@ void Session::read() {
         });
 }
 
+void Session::reply(const char* status) {
+    reply(std::string(status));
+}
+
 void Session::reply(const std::string& status) {
     enqueue({{"status",status}});
     read();
