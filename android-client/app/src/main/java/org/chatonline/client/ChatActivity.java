@@ -63,7 +63,7 @@ public final class ChatActivity extends Activity {
     private static final int SERVER_PORT = 8888;
     private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
-    private enum Screen { CONNECT, AUTH, INBOX, CHAT }
+    private enum Screen { CONNECT, AUTH, INBOX, CHAT, GROUP_CHAT }
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
 
@@ -88,7 +88,18 @@ public final class ChatActivity extends Activity {
         Conversation(String user) { this.user = user; }
     }
 
+    private static final class GroupConversation {
+        final long id;
+        final String name;
+        final ArrayDeque<Message> messages = new ArrayDeque<>();
+        String draft = "";
+        String error = "";
+
+        GroupConversation(long id, String name) { this.id = id; this.name = name; }
+    }
+
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
+    private final Map<Long, GroupConversation> groupConversations = new LinkedHashMap<>();
     private ChatUi ui;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
@@ -103,8 +114,10 @@ public final class ChatActivity extends Activity {
     private AlertDialog activeDialog;
     private PasswordChange passwordChange;
     private Conversation selected, pendingThread;
+    private GroupConversation selectedGroup, pendingGroup;
     private ChatConnection connection;
     private Request pending;
+    private Request pendingGroupAction;
     private Handler heartbeatHandler;
     private final Runnable heartbeat = this::sendHeartbeat;
     private int generation;
@@ -154,6 +167,7 @@ public final class ChatActivity extends Activity {
             case AUTH: buildEntry(true); break;
             case INBOX: buildInbox(); break;
             case CHAT: buildChat(); break;
+            case GROUP_CHAT: buildGroupChat(); break;
         }
         if (Build.VERSION.SDK_INT >= 33) {
             if (backCallback != null) getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
@@ -586,12 +600,11 @@ public final class ChatActivity extends Activity {
 
     private void showGroupsMenu() {
         new AlertDialog.Builder(this).setTitle("群组")
-                .setItems(new String[]{"查看群组", "创建群组", "添加成员", "移除成员", "发送消息"}, (dialog, which) -> {
+                .setItems(new String[]{"查看群组", "创建群组", "添加成员", "移除成员"}, (dialog, which) -> {
                     if (which == 0) requestSocial(Request.GROUPS, json("op", "groups", "token", token));
                     else if (which == 1) promptGroupCreate();
                     else if (which == 2 || which == 3)
-                        promptGroupMember(which == 2 ? Request.GROUP_ADD : Request.GROUP_REMOVE);
-                    else promptGroupMessage();
+                        selectGroupFor(which == 2 ? Request.GROUP_ADD : Request.GROUP_REMOVE);
                 }).show();
     }
 
@@ -611,26 +624,27 @@ public final class ChatActivity extends Activity {
         });
     }
 
-    private void promptGroupMember(Request request) {
+    private void selectGroupFor(Request action) {
+        pendingGroupAction = action;
+        requestSocial(Request.GROUPS, json("op", "groups", "token", token));
+    }
+
+    private void promptGroupMember(Request request, long groupId) {
         LinearLayout form = ui.column();
         ui.pad(form, 22, 8, 22, 0);
-        EditText id = ui.input("群组编号", InputType.TYPE_CLASS_NUMBER);
         EditText user = ui.input("字母、数字或下划线", USER_INPUT);
-        field(form, "群组编号", id, 8);
         field(form, "成员用户名", user, 8);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(request == Request.GROUP_ADD ? "添加群成员" : "移除群成员")
                 .setView(form).setNegativeButton("取消", null).setPositiveButton("确定", null).create();
         showDialog(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            long group;
-            try { group = Long.parseLong(value(id).trim()); } catch (NumberFormatException e) { group = 0; }
             String member = value(user).trim();
-            if (group <= 0 || !USERNAME.matcher(member).matches()) { user.setError("请填写有效的群组编号和用户名"); return; }
+            if (!USERNAME.matcher(member).matches()) { user.setError("请输入有效的用户名"); return; }
             dialog.dismiss();
             JSONObject requestJson = json("op", request == Request.GROUP_ADD ? "group_add" : "group_remove",
                     "token", token, "user", member);
-            try { requestJson.put("group_id", group); } catch (JSONException e) { entryStatus("请求格式错误", true); return; }
+            try { requestJson.put("group_id", groupId); } catch (JSONException e) { entryStatus("请求格式错误", true); return; }
             requestSocial(request, requestJson);
         });
     }
@@ -691,21 +705,84 @@ public final class ChatActivity extends Activity {
 
     private void completeSocial(Request request, JSONObject frame) {
         String status = frame.optString("status");
-        if (request == Request.FRIENDS || request == Request.GROUPS) {
+        if (request == Request.FRIENDS) {
             JSONArray values = frame.optJSONArray(request == Request.FRIENDS ? "friends" : "groups");
-            StringBuilder text = new StringBuilder();
-            if (values != null) for (int i = 0; i < values.length(); ++i) {
-                if (text.length() > 0) text.append('\n');
-                text.append(values.optString(i));
-            }
-            new AlertDialog.Builder(this).setTitle(request == Request.FRIENDS ? "好友列表" : "群组列表")
-                    .setMessage(text.length() == 0 ? "暂无记录" : text.toString()).setPositiveButton("关闭", null).show();
+            showFriendsList(values);
+            return;
+        }
+        if (request == Request.GROUPS) {
+            JSONArray groups = frame.optJSONArray("groups");
+            if (pendingGroupAction != null) {
+                Request action = pendingGroupAction;
+                pendingGroupAction = null;
+                showGroupSelector(groups, action);
+            } else showGroupsList(groups);
             return;
         }
         String message = "ok".equals(status) ? "操作成功" : statusText(status);
         if (request == Request.GROUP_CREATE && "ok".equals(status))
             message = "群组已创建，编号：" + frame.optLong("group_id");
+        if (request == Request.GROUP_SEND && "queued".equals(status)) {
+            completeGroupSend();
+            message = "群消息已发送";
+        }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void showFriendsList(JSONArray values) {
+        if (values == null || values.length() == 0) {
+            new AlertDialog.Builder(this).setTitle("我的好友")
+                    .setMessage("还没有好友，先添加一个吧")
+                    .setPositiveButton("添加好友", (d, w) -> promptFriend("添加好友", Request.FRIEND_ADD)).show();
+            return;
+        }
+        String[] names = new String[values.length()];
+        for (int i = 0; i < values.length(); ++i) names[i] = values.optString(i);
+        new AlertDialog.Builder(this).setTitle("我的好友 · 点击开始私聊").setItems(names, (d, which) -> {
+            if (screen == Screen.INBOX) openChat(thread(names[which]));
+        }).setNeutralButton("添加好友", (d, w) -> promptFriend("添加好友", Request.FRIEND_ADD))
+                .setNegativeButton("关闭", null).show();
+    }
+
+    private void showGroupsList(JSONArray values) {
+        if (values == null || values.length() == 0) {
+            new AlertDialog.Builder(this).setTitle("我的群组")
+                    .setMessage("还没有群组，先创建一个吧")
+                    .setPositiveButton("创建群组", (d, w) -> promptGroupCreate()).show();
+            return;
+        }
+        String[] labels = new String[values.length()];
+        long[] ids = new long[values.length()];
+        for (int i = 0; i < values.length(); ++i) {
+            String value = values.optString(i);
+            int separator = value.indexOf(':');
+            try { ids[i] = Long.parseLong(separator > 0 ? value.substring(0, separator) : value); }
+            catch (NumberFormatException e) { ids[i] = 0; }
+            labels[i] = separator > 0 ? value.substring(separator + 1) : value;
+        }
+        new AlertDialog.Builder(this).setTitle("我的群组 · 点击进入群聊").setItems(labels, (d, which) -> {
+            if (ids[which] > 0 && screen == Screen.INBOX) openGroup(ids[which], labels[which]);
+        }).setNegativeButton("关闭", null).show();
+    }
+
+    private void showGroupSelector(JSONArray values, Request action) {
+        if (values == null || values.length() == 0) {
+            Toast.makeText(this, "请先创建一个群组", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] labels = new String[values.length()];
+        long[] ids = new long[values.length()];
+        for (int i = 0; i < values.length(); ++i) {
+            String value = values.optString(i);
+            int separator = value.indexOf(':');
+            try { ids[i] = Long.parseLong(separator > 0 ? value.substring(0, separator) : value); }
+            catch (NumberFormatException e) { ids[i] = 0; }
+            labels[i] = separator > 0 ? value.substring(separator + 1) : value;
+        }
+        new AlertDialog.Builder(this).setTitle(action == Request.GROUP_ADD ? "选择要添加成员的群组" : "选择要移除成员的群组")
+                .setItems(labels, (d, which) -> {
+                    if (ids[which] > 0) promptGroupMember(action, ids[which]);
+                }).setNegativeButton("取消", null).show();
     }
 
     private void showDialog(AlertDialog dialog) {
@@ -744,6 +821,130 @@ public final class ChatActivity extends Activity {
         selected = thread;
         thread.unread = 0;
         show(Screen.CHAT);
+    }
+
+    private void openGroup(long id, String name) {
+        selectedGroup = groupConversations.get(id);
+        if (selectedGroup == null) {
+            selectedGroup = new GroupConversation(id, name);
+            groupConversations.put(id, selectedGroup);
+        }
+        show(Screen.GROUP_CHAT);
+    }
+
+    private void buildGroupChat() {
+        LinearLayout header = ui.row();
+        header.setBackgroundColor(WHITE);
+        ui.pad(header, 12, 8, 16, 8);
+        Button back = ui.button("‹", false, v -> returnToInbox());
+        back.setTextSize(27);
+        back.setContentDescription("返回会话列表");
+        header.addView(back);
+        TextView avatar = ui.avatar(selectedGroup.name, 40);
+        header.addView(avatar);
+        LinearLayout identity = ui.column();
+        ui.pad(identity, 10, 0, 0, 0);
+        header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.add(identity, preview(selectedGroup.name, 19, INK, true), 0);
+        ui.add(identity, ui.text("群聊 · 编号 " + selectedGroup.id, 12, MUTED, false), 0);
+        ui.add(page, header, 0);
+        divider();
+
+        messageScroll = new ScrollView(this);
+        messages = ui.column();
+        ui.pad(messages, 16, 14, 16, 16);
+        messageScroll.addView(messages, new ScrollView.LayoutParams(-1, -2));
+        page.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        divider();
+
+        LinearLayout footer = ui.column();
+        footer.setBackgroundColor(WHITE);
+        ui.pad(footer, 12, 8, 12, 10);
+        chatNotice = feedback();
+        ui.add(footer, chatNotice, 0);
+        LinearLayout actions = ui.row();
+        composer = ui.input("输入群消息", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        composer.setSingleLine(false);
+        composer.setMaxLines(4);
+        composer.setText(selectedGroup.draft);
+        actions.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
+        send = ui.button("发送", true, v -> sendGroupMessage());
+        LinearLayout.LayoutParams sendSize = new LinearLayout.LayoutParams(-2, -2);
+        sendSize.leftMargin = ui.dp(8);
+        actions.addView(send, sendSize);
+        ui.add(footer, actions, 4);
+        ui.add(page, footer, 0);
+        renderGroupComposer();
+        refreshGroupMessages(true);
+    }
+
+    private void refreshGroupMessages(boolean scrollToBottom) {
+        messages.removeAllViews();
+        if (selectedGroup.messages.isEmpty()) {
+            TextView empty = ui.text("还没有群消息", 14, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            ui.add(messages, empty, 16);
+        }
+        for (Message message : selectedGroup.messages) {
+            LinearLayout line = ui.row();
+            line.setGravity(message.outgoing ? Gravity.END : Gravity.START);
+            LinearLayout bubble = ui.column();
+            bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
+            ui.pad(bubble, 13, 8, 13, 8);
+            TextView content = ui.text(message.text, 16, INK, false);
+            content.setMaxWidth(ui.dp(Math.max(120, Math.min(400,
+                    getResources().getConfiguration().screenWidthDp - 110))));
+            ui.add(bubble, content, 0);
+            ui.add(bubble, ui.text(time(message), 11, MUTED, false), 2);
+            line.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
+            ui.add(messages, line, 8);
+        }
+        if (scrollToBottom) messageScroll.post(() -> messageScroll.scrollTo(0, messages.getHeight()));
+    }
+
+    private void renderGroupComposer() {
+        boolean sending = pendingGroup == selectedGroup;
+        composer.setEnabled(!sending);
+        ui.enabled(send, pending == null);
+        String message = sending ? "发送中…" : selectedGroup.error;
+        feedback(chatNotice, message, !sending && !message.isEmpty());
+    }
+
+    private void sendGroupMessage() {
+        if (connection == null || pending != null) return;
+        String text = value(composer);
+        if (text.isEmpty() || byteLength(text) > 4096) {
+            selectedGroup.error = "消息正文须为 1–4096 个 UTF-8 字节";
+            renderGroupComposer();
+            return;
+        }
+        try {
+            JSONObject request = json("op", "group_send", "token", token, "text", text);
+            request.put("group_id", selectedGroup.id);
+            connection.send(request);
+            selectedGroup.draft = text;
+            selectedGroup.error = "";
+            pendingGroup = selectedGroup;
+            pendingText = text;
+            pending = Request.GROUP_SEND;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException e) {
+            selectedGroup.error = e.getMessage();
+        }
+        renderGroupComposer();
+    }
+
+    private void completeGroupSend() {
+        if (pendingGroup == null) return;
+        pendingGroup.messages.addLast(new Message(pendingText, true));
+        pendingGroup.draft = "";
+        pendingGroup.error = "";
+        if (screen == Screen.GROUP_CHAT && selectedGroup == pendingGroup) {
+            composer.setText("");
+            refreshGroupMessages(true);
+        }
+        pendingGroup = null;
+        pendingText = "";
     }
 
     private void buildChat() {
@@ -986,12 +1187,23 @@ public final class ChatActivity extends Activity {
         renderComposer();
     }
 
+    private GroupConversation groupThread(long id) {
+        GroupConversation existing = groupConversations.get(id);
+        if (existing != null) return existing;
+        GroupConversation created = new GroupConversation(id, "群组 " + id);
+        groupConversations.put(id, created);
+        return created;
+    }
+
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
             if (!token.isEmpty() && "group_message".equals(frame.optString("event"))) {
-                Toast.makeText(this, "群组 " + frame.optLong("group_id") + " · " + from + "："
-                        + frame.optString("text"), Toast.LENGTH_LONG).show();
+                long groupId = frame.optLong("group_id");
+                GroupConversation group = groupThread(groupId);
+                group.messages.addLast(new Message(from + "：" + frame.optString("text"), false));
+                if (screen == Screen.GROUP_CHAT && selectedGroup == group) refreshGroupMessages(true);
+                else Toast.makeText(this, "群组 " + groupId + " 收到新消息", Toast.LENGTH_LONG).show();
             }
             if (!token.isEmpty() && "message".equals(frame.optString("event")) && USERNAME.matcher(from).matches()) {
                 Conversation thread = thread(from);
@@ -1100,13 +1312,22 @@ public final class ChatActivity extends Activity {
         rememberAccount = false;
         if (password != null) password.setText("");
         selected = null;
+        selectedGroup = null;
         conversations.clear();
+        groupConversations.clear();
         entryMessage = changeUnconfirmed ? reason + "，无法确认密码是否已修改" : reason;
         entryError = !"已断开".equals(reason);
         show(Screen.CONNECT);
     }
 
     private void returnToInbox() {
+        if (screen == Screen.GROUP_CHAT) {
+            selectedGroup.draft = value(composer);
+            selectedGroup = null;
+            hideKeyboard();
+            show(Screen.INBOX);
+            return;
+        }
         selected.draft = value(composer);
         selected = null;
         hideKeyboard();
@@ -1116,6 +1337,7 @@ public final class ChatActivity extends Activity {
     private void goBack() {
         switch (screen) {
             case CHAT: returnToInbox(); break;
+            case GROUP_CHAT: returnToInbox(); break;
             case INBOX: showAccount(); break;
             case AUTH: connection.close(); break;
             case CONNECT: super.onBackPressed(); break;
