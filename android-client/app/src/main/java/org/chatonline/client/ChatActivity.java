@@ -65,7 +65,8 @@ public final class ChatActivity extends Activity {
 
     private enum Screen { CONNECT, AUTH, INBOX, CHAT, GROUP_CHAT }
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
-        FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
+        FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
+        FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
 
     private static final class Message {
         final String text;
@@ -92,6 +93,7 @@ public final class ChatActivity extends Activity {
         final long id;
         final String name;
         final ArrayDeque<Message> messages = new ArrayDeque<>();
+        int unread;
         String draft = "";
         String error = "";
 
@@ -392,12 +394,12 @@ public final class ChatActivity extends Activity {
 
     private void refreshInbox() {
         inbox.removeAllViews();
-        if (conversations.isEmpty()) {
+        if (conversations.isEmpty() && groupConversations.isEmpty()) {
             LinearLayout empty = ui.column();
             ui.pad(empty, 18, 18, 18, 18);
             empty.setBackground(ui.rounded(WHITE, 18, LINE));
             ui.add(empty, ui.text("还没有会话", 19, INK, true), 0);
-            ui.add(empty, ui.text("输入对方用户名，开始第一条私聊。", 14, MUTED, false), 4);
+            ui.add(empty, ui.text("输入用户名或打开群组，开始聊天。", 14, MUTED, false), 4);
             ui.add(inbox, empty, 2);
             return;
         }
@@ -405,6 +407,7 @@ public final class ChatActivity extends Activity {
         Collections.reverse(ordered);
         ordered.sort(Comparator.comparingInt((Conversation item) -> item.unread == 0 ? 1 : 0));
         for (Conversation thread : ordered) ui.add(inbox, conversationRow(thread), 8);
+        for (GroupConversation group : groupConversations.values()) ui.add(inbox, groupRow(group), 8);
     }
 
     private View conversationRow(Conversation thread) {
@@ -433,6 +436,34 @@ public final class ChatActivity extends Activity {
         row.addView(end);
         row.setFocusable(true);
         row.setOnClickListener(v -> openChat(thread));
+        return row;
+    }
+
+    private View groupRow(GroupConversation group) {
+        LinearLayout row = ui.row();
+        row.setBackground(ui.ripple(WHITE, 18, LINE));
+        ui.pad(row, 12, 10, 12, 10);
+        row.addView(ui.avatar(group.name, 46));
+        LinearLayout info = ui.column();
+        ui.pad(info, 12, 0, 10, 0);
+        row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.add(info, preview(group.name, 17, INK, true), 0);
+        Message last = group.messages.peekLast();
+        ui.add(info, preview(last == null ? "暂无群消息" : last.text, 14, MUTED, false), 2);
+        LinearLayout end = ui.column();
+        end.setGravity(Gravity.END);
+        if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
+        if (group.unread > 0) {
+            String count = group.unread > 99 ? "99+" : String.valueOf(group.unread);
+            TextView badge = ui.text(count, 12, FOREST, true);
+            badge.setContentDescription(count + " 条未读群消息");
+            badge.setBackground(ui.rounded(LIME, 12, 0));
+            ui.pad(badge, 8, 1, 8, 1);
+            end.addView(badge);
+        }
+        row.addView(end);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> openGroup(group.id, group.name));
         return row;
     }
 
@@ -573,11 +604,26 @@ public final class ChatActivity extends Activity {
     }
 
     private void showFriendsMenu() {
+        if (screen != null) {
+            showFriendsMenuNext();
+            return;
+        }
         new AlertDialog.Builder(this).setTitle("好友")
                 .setItems(new String[]{"查看好友", "添加好友", "删除好友"}, (dialog, which) -> {
                     if (which == 0) requestSocial(Request.FRIENDS, json("op", "friends", "token", token));
                     else promptFriend(which == 1 ? "添加好友" : "删除好友",
                             which == 1 ? Request.FRIEND_ADD : Request.FRIEND_REMOVE);
+                }).show();
+    }
+
+    private void showFriendsMenuNext() {
+        new AlertDialog.Builder(this).setTitle("好友")
+                .setItems(new String[]{"查看好友", "发送好友请求", "好友请求", "删除好友"}, (dialog, which) -> {
+                    if (which == 0) requestSocial(Request.FRIENDS, json("op", "friends", "token", token));
+                    else if (which == 1) promptFriend("发送好友请求", Request.FRIEND_REQUEST);
+                    else if (which == 2) requestSocial(Request.FRIEND_REQUESTS,
+                            json("op", "friend_requests", "token", token));
+                    else promptFriend("删除好友", Request.FRIEND_REMOVE);
                 }).show();
     }
 
@@ -593,7 +639,9 @@ public final class ChatActivity extends Activity {
             String user = value(input).trim();
             if (!USERNAME.matcher(user).matches()) { input.setError("用户名格式不正确"); return; }
             dialog.dismiss();
-            requestSocial(request, json("op", request == Request.FRIEND_ADD ? "friend_add" : "friend_remove",
+            String op = request == Request.FRIEND_REQUEST ? "friend_request"
+                    : (request == Request.FRIEND_ADD ? "friend_add" : "friend_remove");
+            requestSocial(request, json("op", op,
                     "token", token, "user", user));
         });
     }
@@ -706,8 +754,12 @@ public final class ChatActivity extends Activity {
     private void completeSocial(Request request, JSONObject frame) {
         String status = frame.optString("status");
         if (request == Request.FRIENDS) {
-            JSONArray values = frame.optJSONArray(request == Request.FRIENDS ? "friends" : "groups");
+            JSONArray values = frame.optJSONArray("friends");
             showFriendsList(values);
+            return;
+        }
+        if (request == Request.FRIEND_REQUESTS) {
+            showFriendRequests(frame.optJSONArray("requests"));
             return;
         }
         if (request == Request.GROUPS) {
@@ -727,6 +779,28 @@ public final class ChatActivity extends Activity {
             message = "群消息已发送";
         }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void showFriendRequests(JSONArray values) {
+        if (values == null || values.length() == 0) {
+            new AlertDialog.Builder(this).setTitle("好友请求")
+                    .setMessage("暂无待处理的好友请求")
+                    .setPositiveButton("确定", null).show();
+            return;
+        }
+        String[] names = new String[values.length()];
+        for (int i = 0; i < values.length(); ++i) names[i] = values.optString(i);
+        new AlertDialog.Builder(this).setTitle("好友请求")
+                .setItems(names, (dialog, which) -> {
+                    String requester = names[which];
+                    new AlertDialog.Builder(this).setTitle("新的好友请求")
+                            .setMessage("是否接受 " + requester + " 的请求？")
+                            .setPositiveButton("接受", (d, w) -> requestSocial(Request.FRIEND_ACCEPT,
+                                    json("op", "friend_accept", "token", token, "user", requester)))
+                            .setNegativeButton("拒绝", (d, w) -> requestSocial(Request.FRIEND_REJECT,
+                                    json("op", "friend_reject", "token", token, "user", requester)))
+                            .setNeutralButton("取消", null).show();
+                }).setNegativeButton("关闭", null).show();
     }
 
     private void showFriendsList(JSONArray values) {
@@ -829,6 +903,7 @@ public final class ChatActivity extends Activity {
             selectedGroup = new GroupConversation(id, name);
             groupConversations.put(id, selectedGroup);
         }
+        selectedGroup.unread = 0;
         show(Screen.GROUP_CHAT);
     }
 
@@ -943,6 +1018,7 @@ public final class ChatActivity extends Activity {
             composer.setText("");
             refreshGroupMessages(true);
         }
+        if (screen == Screen.INBOX) refreshInbox();
         pendingGroup = null;
         pendingText = "";
     }
@@ -1202,8 +1278,13 @@ public final class ChatActivity extends Activity {
                 long groupId = frame.optLong("group_id");
                 GroupConversation group = groupThread(groupId);
                 group.messages.addLast(new Message(from + "：" + frame.optString("text"), false));
-                if (screen == Screen.GROUP_CHAT && selectedGroup == group) refreshGroupMessages(true);
-                else Toast.makeText(this, "群组 " + groupId + " 收到新消息", Toast.LENGTH_LONG).show();
+                if (screen == Screen.GROUP_CHAT && selectedGroup == group) {
+                    refreshGroupMessages(true);
+                } else {
+                    group.unread = Math.min(100, group.unread + 1);
+                    if (screen == Screen.INBOX) refreshInbox();
+                    else Toast.makeText(this, "群组 " + groupId + " 收到新消息", Toast.LENGTH_LONG).show();
+                }
             }
             if (!token.isEmpty() && "message".equals(frame.optString("event")) && USERNAME.matcher(from).matches()) {
                 Conversation thread = thread(from);
@@ -1251,6 +1332,10 @@ public final class ChatActivity extends Activity {
             case PING:
                 break;
             case FRIEND_ADD:
+            case FRIEND_REQUEST:
+            case FRIEND_REQUESTS:
+            case FRIEND_ACCEPT:
+            case FRIEND_REJECT:
             case FRIEND_REMOVE:
             case FRIENDS:
             case GROUP_CREATE:

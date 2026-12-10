@@ -16,6 +16,13 @@ std::string create_token();
 enum class SocialResult { ok, invalid, not_found, exists, unavailable };
 SocialResult add_friend(const std::string& path, const std::string& user,
                         const std::string& other);
+SocialResult request_friend(const std::string& path, const std::string& requester,
+                            const std::string& target);
+std::vector<std::string> list_friend_requests(const std::string& path, const std::string& target);
+SocialResult accept_friend_request(const std::string& path, const std::string& target,
+                                   const std::string& requester);
+SocialResult reject_friend_request(const std::string& path, const std::string& target,
+                                   const std::string& requester);
 SocialResult remove_friend(const std::string& path, const std::string& user,
                            const std::string& other);
 std::vector<std::string> list_friends(const std::string& path, const std::string& user);

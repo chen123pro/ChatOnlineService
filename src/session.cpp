@@ -122,6 +122,8 @@ void Session::request(const json& doc) {
     }
     if (op != "send" && op != "ping" && op != "change_password"
         && op != "friend_add" && op != "friend_remove" && op != "friends"
+        && op != "friend_request" && op != "friend_requests"
+        && op != "friend_accept" && op != "friend_reject"
         && op != "group_create" && op != "group_add" && op != "group_remove"
         && op != "group_send"
         && op != "groups") { reply("invalid_request"); return; }
@@ -140,6 +142,20 @@ void Session::request(const json& doc) {
             auto result = op == "friend_add" ? server_.add_friend(user_, other)
                                               : server_.remove_friend(user_, other);
             reply(social_status(result));
+            return;
+        }
+        if (op == "friend_request" || op == "friend_accept" || op == "friend_reject") {
+            auto other = field(doc, "user");
+            if (!valid_user(other)) { reply("invalid_request"); return; }
+            SocialResult result = op == "friend_request"
+                ? server_.request_friend(user_, other)
+                : (op == "friend_accept" ? server_.accept_friend_request(user_, other)
+                                          : server_.reject_friend_request(user_, other));
+            reply(social_status(result));
+            return;
+        }
+        if (op == "friend_requests") {
+            reply(Json{{"status", "ok"}, {"requests", server_.friend_requests(user_)}});
             return;
         }
         if (op == "friends") {

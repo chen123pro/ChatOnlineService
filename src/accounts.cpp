@@ -109,6 +109,9 @@ void initialize_accounts(const std::string& path) {
         "CREATE TABLE IF NOT EXISTS friendships (user_a TEXT NOT NULL, user_b TEXT NOT NULL,"
         "PRIMARY KEY(user_a,user_b), FOREIGN KEY(user_a) REFERENCES accounts(name),"
         "FOREIGN KEY(user_b) REFERENCES accounts(name));"
+        "CREATE TABLE IF NOT EXISTS friend_requests (requester TEXT NOT NULL REFERENCES accounts(name),"
+        "target TEXT NOT NULL REFERENCES accounts(name), created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')) ,"
+        "PRIMARY KEY(requester,target));"
         "CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "name TEXT NOT NULL, owner TEXT NOT NULL REFERENCES accounts(name));"
         "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL REFERENCES groups(id)"
@@ -178,6 +181,63 @@ SocialResult add_friend(const std::string& path, const std::string& user, const 
     if (sqlite3_step(stmt.get()) == SQLITE_DONE) return SocialResult::ok;
     if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return SocialResult::exists;
     throw std::runtime_error("friend write failed");
+}
+
+SocialResult request_friend(const std::string& path, const std::string& requester,
+                            const std::string& target) {
+    if (requester.empty() || requester == target) return SocialResult::invalid;
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    if (!account_exists(db.get(), requester) || !account_exists(db.get(), target)) return SocialResult::not_found;
+    auto [a, b] = ordered_pair(requester, target);
+    auto existing = prepare(db.get(), "SELECT 1 FROM friendships WHERE user_a=? AND user_b=?");
+    sqlite3_bind_text(existing.get(), 1, a.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(existing.get(), 2, b.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(existing.get()) == SQLITE_ROW) return SocialResult::exists;
+    auto stmt = prepare(db.get(), "INSERT INTO friend_requests(requester,target) VALUES(?,?)");
+    sqlite3_bind_text(stmt.get(), 1, requester.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, target.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) == SQLITE_DONE) return SocialResult::ok;
+    if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return SocialResult::exists;
+    throw std::runtime_error("friend request write failed");
+}
+
+std::vector<std::string> list_friend_requests(const std::string& path, const std::string& target) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto stmt = prepare(db.get(), "SELECT requester FROM friend_requests WHERE target=? ORDER BY created_at");
+    sqlite3_bind_text(stmt.get(), 1, target.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::string> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+        result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
+    return result;
+}
+
+SocialResult accept_friend_request(const std::string& path, const std::string& target,
+                                   const std::string& requester) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto request = prepare(db.get(), "SELECT 1 FROM friend_requests WHERE requester=? AND target=?");
+    sqlite3_bind_text(request.get(), 1, requester.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(request.get(), 2, target.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(request.get()) != SQLITE_ROW) return SocialResult::not_found;
+    auto [a, b] = ordered_pair(requester, target);
+    auto friendship = prepare(db.get(), "INSERT OR IGNORE INTO friendships(user_a,user_b) VALUES(?,?)");
+    sqlite3_bind_text(friendship.get(), 1, a.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(friendship.get(), 2, b.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(friendship.get()) != SQLITE_DONE) throw std::runtime_error("friend accept failed");
+    auto remove = prepare(db.get(), "DELETE FROM friend_requests WHERE requester=? AND target=?");
+    sqlite3_bind_text(remove.get(), 1, requester.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(remove.get(), 2, target.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(remove.get()) != SQLITE_DONE) throw std::runtime_error("friend request delete failed");
+    return SocialResult::ok;
+}
+
+SocialResult reject_friend_request(const std::string& path, const std::string& target,
+                                   const std::string& requester) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto stmt = prepare(db.get(), "DELETE FROM friend_requests WHERE requester=? AND target=?");
+    sqlite3_bind_text(stmt.get(), 1, requester.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, target.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("friend request delete failed");
+    return sqlite3_changes(db.get()) == 1 ? SocialResult::ok : SocialResult::not_found;
 }
 
 SocialResult remove_friend(const std::string& path, const std::string& user, const std::string& other) {

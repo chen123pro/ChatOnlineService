@@ -151,6 +151,22 @@ SocialResult Server::add_friend(const std::string& user, const std::string& othe
     return ::add_friend(config_.accounts_db, user, other);
 }
 
+SocialResult Server::request_friend(const std::string& user, const std::string& other) {
+    return ::request_friend(config_.accounts_db, user, other);
+}
+
+std::vector<std::string> Server::friend_requests(const std::string& user) {
+    return ::list_friend_requests(config_.accounts_db, user);
+}
+
+SocialResult Server::accept_friend_request(const std::string& user, const std::string& requester) {
+    return ::accept_friend_request(config_.accounts_db, user, requester);
+}
+
+SocialResult Server::reject_friend_request(const std::string& user, const std::string& requester) {
+    return ::reject_friend_request(config_.accounts_db, user, requester);
+}
+
 SocialResult Server::remove_friend(const std::string& user, const std::string& other) {
     return ::remove_friend(config_.accounts_db, user, other);
 }

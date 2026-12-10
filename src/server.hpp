@@ -23,6 +23,10 @@ public:
     void auth(std::shared_ptr<Session> session, AccountAction action, std::string user,
               std::string password, std::string replacement = {});
     SocialResult add_friend(const std::string& user, const std::string& other);
+    SocialResult request_friend(const std::string& user, const std::string& other);
+    std::vector<std::string> friend_requests(const std::string& user);
+    SocialResult accept_friend_request(const std::string& user, const std::string& requester);
+    SocialResult reject_friend_request(const std::string& user, const std::string& requester);
     SocialResult remove_friend(const std::string& user, const std::string& other);
     std::vector<std::string> friends(const std::string& user);
     SocialResult create_group(const std::string& owner, const std::string& name, std::int64_t& id);
