@@ -20,6 +20,7 @@ private:
     void read();
     void request(const Json& doc);
     void reply(const std::string& status);
+    void reply(const Json& response);
     bool enqueue(const Json& event);
     void write();
     Server& server_;

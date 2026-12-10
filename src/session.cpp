@@ -18,6 +18,20 @@ bool valid_user(const std::string& user) {
     });
 }
 bool valid_password(const std::string& password) { return password.size() >= 12 && password.size() <= 128; }
+bool valid_group_name(const std::string& name) {
+    return !name.empty() && name.size() <= 64
+        && name.find('\n') == std::string::npos && name.find('\r') == std::string::npos;
+}
+std::string social_status(SocialResult result) {
+    switch (result) {
+        case SocialResult::ok: return "ok";
+        case SocialResult::invalid: return "invalid_request";
+        case SocialResult::not_found: return "not_found";
+        case SocialResult::exists: return "already_exists";
+        case SocialResult::unavailable: return "unavailable";
+    }
+    return "unavailable";
+}
 }
 
 Session::Session(Server& server, asio::ip::tcp::socket socket, asio::ssl::context& tls, std::uint64_t id)
@@ -83,6 +97,11 @@ void Session::reply(const std::string& status) {
     read();
 }
 
+void Session::reply(const Json& response) {
+    enqueue(response);
+    read();
+}
+
 void Session::request(const json& doc) {
     auto op = field(doc, "op");
     if (op == "register" || op == "login") {
@@ -97,7 +116,10 @@ void Session::request(const json& doc) {
         server_.auth(shared_from_this(), action, std::move(user), std::move(password));
         return; // Resume reading after authentication completes, preserving request order.
     }
-    if (op != "send" && op != "ping" && op != "change_password") { reply("invalid_request"); return; }
+    if (op != "send" && op != "ping" && op != "change_password"
+        && op != "friend_add" && op != "friend_remove" && op != "friends"
+        && op != "group_create" && op != "group_add" && op != "group_remove"
+        && op != "groups") { reply("invalid_request"); return; }
     auto supplied = field(doc, "token");
     if (user_.empty() || supplied.size() != token_.size()
         || CRYPTO_memcmp(supplied.data(), token_.data(), token_.size()) != 0) {
@@ -106,6 +128,47 @@ void Session::request(const json& doc) {
         return;
     }
     if (op == "ping") { reply("ok"); return; }
+    try {
+        if (op == "friend_add" || op == "friend_remove") {
+            auto other = field(doc, "user");
+            if (!valid_user(other)) { reply("invalid_request"); return; }
+            auto result = op == "friend_add" ? server_.add_friend(user_, other)
+                                              : server_.remove_friend(user_, other);
+            reply(social_status(result));
+            return;
+        }
+        if (op == "friends") {
+            reply(Json{{"status", "ok"}, {"friends", server_.friends(user_)}});
+            return;
+        }
+        if (op == "group_create") {
+            auto name = field(doc, "name");
+            if (!valid_group_name(name)) { reply("invalid_request"); return; }
+            std::int64_t group_id = 0;
+            auto result = server_.create_group(user_, name, group_id);
+            if (result == SocialResult::ok)
+                reply(Json{{"status", "ok"}, {"group_id", group_id}});
+            else reply(social_status(result));
+            return;
+        }
+        if (op == "group_add" || op == "group_remove") {
+            auto member = field(doc, "user");
+            auto id = doc.value("group_id", static_cast<std::int64_t>(0));
+            if (!valid_user(member) || id <= 0) { reply("invalid_request"); return; }
+            auto result = op == "group_add" ? server_.add_group_member(id, user_, member)
+                                             : server_.remove_group_member(id, user_, member);
+            reply(social_status(result));
+            return;
+        }
+        if (op == "groups") {
+            reply(Json{{"status", "ok"}, {"groups", server_.groups(user_)}});
+            return;
+        }
+    } catch (const std::exception& e) {
+        record(Level::error, "social_store_error", {{"conn", id_}, {"reason", e.what()}});
+        reply("unavailable");
+        return;
+    }
     if (op == "change_password") {
         auto current = field(doc, "current_password");
         auto replacement = field(doc, "new_password");

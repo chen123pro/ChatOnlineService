@@ -37,6 +37,25 @@ TEST_F(AccountsTest, UnknownUserCannotLogin) {
     EXPECT_EQ(authenticate(path, false, "unknown", "unknown password"), AuthResult::invalid);
 }
 
+TEST_F(AccountsTest, FriendshipsAndGroupsSurviveReinitialization) {
+    ASSERT_EQ(authenticate(path, true, "alice", "alice password"), AuthResult::ok);
+    ASSERT_EQ(authenticate(path, true, "bob", "bob password"), AuthResult::ok);
+    EXPECT_EQ(add_friend(path, "alice", "bob"), SocialResult::ok);
+    EXPECT_EQ(add_friend(path, "bob", "alice"), SocialResult::exists);
+    EXPECT_EQ(list_friends(path, "alice"), std::vector<std::string>({"bob"}));
+
+    std::int64_t group = 0;
+    EXPECT_EQ(create_group(path, "alice", "friends", group), SocialResult::ok);
+    ASSERT_GT(group, 0);
+    EXPECT_EQ(add_group_member(path, group, "alice", "bob"), SocialResult::ok);
+    EXPECT_EQ(add_group_member(path, group, "alice", "bob"), SocialResult::exists);
+    EXPECT_EQ(list_groups(path, "bob"), std::vector<std::string>({"1:friends"}));
+
+    initialize_accounts(path);
+    EXPECT_EQ(list_friends(path, "bob"), std::vector<std::string>({"alice"}));
+    EXPECT_EQ(list_groups(path, "alice"), std::vector<std::string>({"1:friends"}));
+}
+
 TEST(Token, UsesDistinct256BitValues) {
     std::set<std::string> tokens;
     for (int i = 0; i < 16; ++i) {

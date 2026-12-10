@@ -5,7 +5,6 @@ import static org.chatonline.client.ChatUi.*;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Insets;
 import android.os.Build;
@@ -48,6 +47,7 @@ import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 import org.json.JSONException;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class ChatActivity extends Activity {
@@ -55,11 +55,15 @@ public final class ChatActivity extends Activity {
     private static final int MAX_THREADS = 80;
     private static final int MAX_MESSAGES = 80;
     private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{1,32}");
-    private static final Pattern IPV4 = Pattern.compile("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}");
+    // Keep the mobile client pointed at the deployment described by the server config.
+    // Public endpoint used by phones outside the server's private network.
+    private static final String SERVER_ADDRESS = "139.199.83.216";
+    private static final int SERVER_PORT = 8888;
     private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
     private enum Screen { CONNECT, AUTH, INBOX, CHAT }
-    private enum Request { REGISTER, LOGIN, SEND, CHANGE_PASSWORD }
+    private enum Request { REGISTER, LOGIN, SEND, CHANGE_PASSWORD,
+        FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS }
 
     private static final class Message {
         final String text;
@@ -84,12 +88,11 @@ public final class ChatActivity extends Activity {
 
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
     private ChatUi ui;
-    private SharedPreferences settings;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
     private LinearLayout page, inbox, messages;
     private ScrollView messageScroll;
-    private EditText host, port, username, password, composer;
+    private EditText username, password, composer;
     private CheckBox rememberPassword;
     private Button primary, secondary, send;
     private TextView notice, chatNotice;
@@ -108,10 +111,9 @@ public final class ChatActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         ui = new ChatUi(this);
-        settings = getSharedPreferences("server", MODE_PRIVATE);
         rememberedLogin = new RememberedLogin(this);
-        address = settings.getString("address", "");
-        endpointPort = settings.getString("port", "8888");
+        address = SERVER_ADDRESS;
+        endpointPort = Integer.toString(SERVER_PORT);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(PAPER);
@@ -129,13 +131,14 @@ public final class ChatActivity extends Activity {
         }
         setContentView(root);
         show(Screen.CONNECT);
+        startConnection();
     }
 
     private void show(Screen next) {
         screen = next;
         page.removeAllViews();
         page.requestFocus();
-        host = port = username = password = composer = null;
+        username = password = composer = null;
         rememberPassword = null;
         primary = secondary = send = null;
         notice = chatNotice = null;
@@ -200,16 +203,10 @@ public final class ChatActivity extends Activity {
             nextField(username, password);
             submitOnDone(password, this::authenticate);
         } else {
-            host = ui.input("例如 203.0.113.10", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-            host.setText(address);
-            field(card, "服务器 IPv4 地址", host, 16);
-            port = ui.input("8888", InputType.TYPE_CLASS_NUMBER);
-            port.setText(endpointPort);
-            field(card, "对外端口", port, 12);
+            ui.add(card, ui.text("服务端地址已固定", 14, HINT, false), 16);
+            ui.add(card, ui.text(endpoint(), 18, INK, true), 6);
             primary = ui.button("连接", true, v -> startConnection());
             secondary = ui.button("取消连接", false, v -> connection.close());
-            nextField(host, port);
-            submitOnDone(port, this::startConnection);
         }
         notice = feedback();
         ui.add(card, notice, 12);
@@ -322,8 +319,6 @@ public final class ChatActivity extends Activity {
         if (screen == Screen.CONNECT) {
             boolean ready = connection == null;
             ui.enabled(primary, ready);
-            host.setEnabled(ready);
-            port.setEnabled(ready);
             secondary.setVisibility(ready ? View.GONE : View.VISIBLE);
         } else {
             boolean ready = pending == null;
@@ -363,6 +358,8 @@ public final class ChatActivity extends Activity {
         ui.pad(tools, 20, 12, 20, 10);
         TextView section = ui.text("在线私聊", 16, MUTED, true);
         tools.addView(section, new LinearLayout.LayoutParams(0, -2, 1));
+        tools.addView(ui.button("好友", false, v -> showFriendsMenu()));
+        tools.addView(ui.button("群组", false, v -> showGroupsMenu()));
         tools.addView(ui.button("＋ 新建私聊", true, v -> newConversation()));
         ui.add(page, tools, 0);
 
@@ -556,6 +553,110 @@ public final class ChatActivity extends Activity {
         submitOnDone(recipient, open);
     }
 
+    private void showFriendsMenu() {
+        new AlertDialog.Builder(this).setTitle("好友")
+                .setItems(new String[]{"查看好友", "添加好友", "删除好友"}, (dialog, which) -> {
+                    if (which == 0) requestSocial(Request.FRIENDS, json("op", "friends", "token", token));
+                    else promptFriend(which == 1 ? "添加好友" : "删除好友",
+                            which == 1 ? Request.FRIEND_ADD : Request.FRIEND_REMOVE);
+                }).show();
+    }
+
+    private void promptFriend(String title, Request request) {
+        EditText input = ui.input("字母、数字或下划线", USER_INPUT);
+        LinearLayout form = ui.column();
+        ui.pad(form, 22, 8, 22, 0);
+        field(form, "用户名", input, 8);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title).setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("确定", null).create();
+        showDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String user = value(input).trim();
+            if (!USERNAME.matcher(user).matches()) { input.setError("用户名格式不正确"); return; }
+            dialog.dismiss();
+            requestSocial(request, json("op", request == Request.FRIEND_ADD ? "friend_add" : "friend_remove",
+                    "token", token, "user", user));
+        });
+    }
+
+    private void showGroupsMenu() {
+        new AlertDialog.Builder(this).setTitle("群组")
+                .setItems(new String[]{"查看群组", "创建群组", "添加成员", "移除成员"}, (dialog, which) -> {
+                    if (which == 0) requestSocial(Request.GROUPS, json("op", "groups", "token", token));
+                    else if (which == 1) promptGroupCreate();
+                    else promptGroupMember(which == 2 ? Request.GROUP_ADD : Request.GROUP_REMOVE);
+                }).show();
+    }
+
+    private void promptGroupCreate() {
+        EditText input = ui.input("最多 64 个字符", USER_INPUT);
+        LinearLayout form = ui.column();
+        ui.pad(form, 22, 8, 22, 0);
+        field(form, "群组名称", input, 8);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("创建群组").setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("创建", null).create();
+        showDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String name = value(input).trim();
+            if (name.isEmpty() || name.length() > 64) { input.setError("群组名称长度为 1–64"); return; }
+            dialog.dismiss();
+            requestSocial(Request.GROUP_CREATE, json("op", "group_create", "token", token, "name", name));
+        });
+    }
+
+    private void promptGroupMember(Request request) {
+        LinearLayout form = ui.column();
+        ui.pad(form, 22, 8, 22, 0);
+        EditText id = ui.input("群组编号", InputType.TYPE_CLASS_NUMBER);
+        EditText user = ui.input("字母、数字或下划线", USER_INPUT);
+        field(form, "群组编号", id, 8);
+        field(form, "成员用户名", user, 8);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(request == Request.GROUP_ADD ? "添加群成员" : "移除群成员")
+                .setView(form).setNegativeButton("取消", null).setPositiveButton("确定", null).create();
+        showDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            long group;
+            try { group = Long.parseLong(value(id).trim()); } catch (NumberFormatException e) { group = 0; }
+            String member = value(user).trim();
+            if (group <= 0 || !USERNAME.matcher(member).matches()) { user.setError("请填写有效的群组编号和用户名"); return; }
+            dialog.dismiss();
+            JSONObject requestJson = json("op", request == Request.GROUP_ADD ? "group_add" : "group_remove",
+                    "token", token, "user", member);
+            try { requestJson.put("group_id", group); } catch (JSONException e) { entryStatus("请求格式错误", true); return; }
+            requestSocial(request, requestJson);
+        });
+    }
+
+    private void requestSocial(Request request, JSONObject payload) {
+        if (connection == null || pending != null) return;
+        try {
+            connection.send(payload);
+            pending = request;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void completeSocial(Request request, JSONObject frame) {
+        String status = frame.optString("status");
+        if (request == Request.FRIENDS || request == Request.GROUPS) {
+            JSONArray values = frame.optJSONArray(request == Request.FRIENDS ? "friends" : "groups");
+            StringBuilder text = new StringBuilder();
+            if (values != null) for (int i = 0; i < values.length(); ++i) {
+                if (text.length() > 0) text.append('\n');
+                text.append(values.optString(i));
+            }
+            new AlertDialog.Builder(this).setTitle(request == Request.FRIENDS ? "好友列表" : "群组列表")
+                    .setMessage(text.length() == 0 ? "暂无记录" : text.toString()).setPositiveButton("关闭", null).show();
+            return;
+        }
+        String message = "ok".equals(status) ? "操作成功" : statusText(status);
+        if (request == Request.GROUP_CREATE && "ok".equals(status))
+            message = "群组已创建，编号：" + frame.optLong("group_id");
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
     private void showDialog(AlertDialog dialog) {
         activeDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
@@ -726,16 +827,6 @@ public final class ChatActivity extends Activity {
 
     private void startConnection() {
         if (connection != null) return;
-        address = value(host).trim();
-        endpointPort = value(port).trim();
-        int number;
-        try { number = Integer.parseInt(endpointPort); }
-        catch (NumberFormatException e) { number = 0; }
-        if (!validAddress(address) || number < 1 || number > 65535) {
-            entryStatus("请输入有效的 IPv4 地址和 1–65535 之间的端口", true);
-            return;
-        }
-        endpointPort = Integer.toString(number);
         hideKeyboard();
         int current = ++generation;
         connection = new ChatConnection(new ChatConnection.Listener() {
@@ -745,7 +836,6 @@ public final class ChatActivity extends Activity {
 
             @Override public void connected() {
                 update(() -> {
-                    settings.edit().putString("address", address).putString("port", endpointPort).apply();
                     loadRemembered(current);
                 });
             }
@@ -800,14 +890,6 @@ public final class ChatActivity extends Activity {
         runOnUiThread(() -> {
             if (current == generation) Toast.makeText(this, text, Toast.LENGTH_LONG).show();
         });
-    }
-
-    private static boolean validAddress(String ip) {
-        if (!IPV4.matcher(ip).matches()) return false;
-        for (String part : ip.split("\\.")) {
-            if (Integer.parseInt(part) > 255) return false;
-        }
-        return true;
     }
 
     private void authenticate() {
@@ -871,10 +953,14 @@ public final class ChatActivity extends Activity {
         switch (request) {
             case REGISTER:
                 if ("ok".equals(status)) {
+                    String registeredPassword = value(password);
                     signingUp = false;
-                    entryMessage = "注册成功，请登录";
+                    entryMessage = "注册成功，请点击登录";
                     entryError = false;
                     show(Screen.AUTH);
+                    // Registration and login use the same secret. Keep it only in
+                    // the current Activity so the user can submit login directly.
+                    password.setText(registeredPassword);
                 } else entryStatus(statusText(status), true);
                 break;
             case LOGIN:
@@ -893,6 +979,15 @@ public final class ChatActivity extends Activity {
                 break;
             case CHANGE_PASSWORD:
                 if (passwordChange != null) passwordChange.complete(status);
+                break;
+            case FRIEND_ADD:
+            case FRIEND_REMOVE:
+            case FRIENDS:
+            case GROUP_CREATE:
+            case GROUP_ADD:
+            case GROUP_REMOVE:
+            case GROUPS:
+                completeSocial(request, frame);
                 break;
         }
     }
@@ -918,6 +1013,8 @@ public final class ChatActivity extends Activity {
             case "invalid_credentials": return "用户名或密码不正确";
             case "already_online": return "该账户已在另一条连接登录";
             case "already_authenticated": return "当前连接已登录";
+            case "already_exists": return "记录已经存在";
+            case "not_found": return "账号、关系或群组不存在";
             case "unauthorized": return "会话无效，请断开后重新登录";
             case "offline": return "对方不在线，消息未发送";
             case "recipient_unavailable": return "对方暂时无法接收，消息未发送";

@@ -4,8 +4,10 @@
 #include <asio.hpp>
 #include <asio/ssl.hpp>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 class Session;
 class Server {
@@ -18,6 +20,13 @@ public:
     std::shared_ptr<Session> lookup(const std::string& user);
     void auth(std::shared_ptr<Session> session, AccountAction action, std::string user,
               std::string password, std::string replacement = {});
+    SocialResult add_friend(const std::string& user, const std::string& other);
+    SocialResult remove_friend(const std::string& user, const std::string& other);
+    std::vector<std::string> friends(const std::string& user);
+    SocialResult create_group(const std::string& owner, const std::string& name, std::int64_t& id);
+    SocialResult add_group_member(std::int64_t id, const std::string& owner, const std::string& member);
+    SocialResult remove_group_member(std::int64_t id, const std::string& owner, const std::string& member);
+    std::vector<std::string> groups(const std::string& user);
 private:
     struct AuthWork {
         unsigned jobs = 0;

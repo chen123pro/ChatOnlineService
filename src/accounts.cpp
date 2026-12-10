@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using Db = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
@@ -88,13 +89,32 @@ void bind_credential(sqlite3_stmt* stmt, int first, const Credential& credential
         || sqlite3_bind_int(stmt, first + 2, credential.rounds) != SQLITE_OK)
         throw std::runtime_error("account parameters unavailable");
 }
+
+bool account_exists(sqlite3* db, const std::string& user) {
+    auto stmt = prepare(db, "SELECT 1 FROM accounts WHERE name=?");
+    sqlite3_bind_text(stmt.get(), 1, user.c_str(), -1, SQLITE_TRANSIENT);
+    return sqlite3_step(stmt.get()) == SQLITE_ROW;
+}
+
+std::pair<std::string, std::string> ordered_pair(const std::string& left, const std::string& right) {
+    return left < right ? std::make_pair(left, right) : std::make_pair(right, left);
+}
 }
 
 void initialize_accounts(const std::string& path) {
     auto db = connect(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     const char* sql = "CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY NOT NULL,"
                       "salt BLOB NOT NULL, hash BLOB NOT NULL, rounds INTEGER NOT NULL)";
-    if (sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+    const char* social =
+        "CREATE TABLE IF NOT EXISTS friendships (user_a TEXT NOT NULL, user_b TEXT NOT NULL,"
+        "PRIMARY KEY(user_a,user_b), FOREIGN KEY(user_a) REFERENCES accounts(name),"
+        "FOREIGN KEY(user_b) REFERENCES accounts(name));"
+        "CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "name TEXT NOT NULL, owner TEXT NOT NULL REFERENCES accounts(name));"
+        "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL REFERENCES groups(id)"
+        ",user TEXT NOT NULL REFERENCES accounts(name), PRIMARY KEY(group_id,user));";
+    if (sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK
+        || sqlite3_exec(db.get(), social, nullptr, nullptr, nullptr) != SQLITE_OK)
         throw std::runtime_error("account schema initialization failed");
 }
 
@@ -138,4 +158,97 @@ std::string create_token() {
     token.reserve(bytes.size() * 2);
     for (auto byte : bytes) { token += hex[byte >> 4]; token += hex[byte & 15]; }
     return token;
+}
+
+SocialResult add_friend(const std::string& path, const std::string& user, const std::string& other) {
+    if (user.empty() || user == other) return SocialResult::invalid;
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    if (!account_exists(db.get(), user) || !account_exists(db.get(), other)) return SocialResult::not_found;
+    auto [a, b] = ordered_pair(user, other);
+    auto stmt = prepare(db.get(), "INSERT INTO friendships(user_a,user_b) VALUES(?,?)");
+    sqlite3_bind_text(stmt.get(), 1, a.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, b.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) == SQLITE_DONE) return SocialResult::ok;
+    if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return SocialResult::exists;
+    throw std::runtime_error("friend write failed");
+}
+
+SocialResult remove_friend(const std::string& path, const std::string& user, const std::string& other) {
+    if (user.empty() || user == other) return SocialResult::invalid;
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto [a, b] = ordered_pair(user, other);
+    auto stmt = prepare(db.get(), "DELETE FROM friendships WHERE user_a=? AND user_b=?");
+    sqlite3_bind_text(stmt.get(), 1, a.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, b.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("friend delete failed");
+    return sqlite3_changes(db.get()) == 1 ? SocialResult::ok : SocialResult::not_found;
+}
+
+std::vector<std::string> list_friends(const std::string& path, const std::string& user) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto stmt = prepare(db.get(), "SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END "
+                                 "FROM friendships WHERE user_a=? OR user_b=? ORDER BY 1");
+    for (int i = 1; i <= 3; ++i) sqlite3_bind_text(stmt.get(), i, user.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::string> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+        result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
+    return result;
+}
+
+SocialResult create_group(const std::string& path, const std::string& owner,
+                          const std::string& name, std::int64_t& group_id) {
+    if (name.empty() || name.size() > 64) return SocialResult::invalid;
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    if (!account_exists(db.get(), owner)) return SocialResult::not_found;
+    auto stmt = prepare(db.get(), "INSERT INTO groups(name,owner) VALUES(?,?)");
+    sqlite3_bind_text(stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, owner.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("group write failed");
+    group_id = sqlite3_last_insert_rowid(db.get());
+    auto member = prepare(db.get(), "INSERT INTO group_members(group_id,user) VALUES(?,?)");
+    sqlite3_bind_int64(member.get(), 1, group_id);
+    sqlite3_bind_text(member.get(), 2, owner.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(member.get()) != SQLITE_DONE) throw std::runtime_error("group owner write failed");
+    return SocialResult::ok;
+}
+
+SocialResult add_group_member(const std::string& path, std::int64_t group_id,
+                              const std::string& owner, const std::string& member) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    if (!account_exists(db.get(), member)) return SocialResult::not_found;
+    auto group = prepare(db.get(), "SELECT 1 FROM groups WHERE id=? AND owner=?");
+    sqlite3_bind_int64(group.get(), 1, group_id);
+    sqlite3_bind_text(group.get(), 2, owner.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(group.get()) != SQLITE_ROW) return SocialResult::not_found;
+    auto stmt = prepare(db.get(), "INSERT INTO group_members(group_id,user) VALUES(?,?)");
+    sqlite3_bind_int64(stmt.get(), 1, group_id);
+    sqlite3_bind_text(stmt.get(), 2, member.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) == SQLITE_DONE) return SocialResult::ok;
+    if (sqlite3_extended_errcode(db.get()) == SQLITE_CONSTRAINT_PRIMARYKEY) return SocialResult::exists;
+    throw std::runtime_error("group member write failed");
+}
+
+SocialResult remove_group_member(const std::string& path, std::int64_t group_id,
+                                 const std::string& owner, const std::string& member) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto group = prepare(db.get(), "SELECT 1 FROM groups WHERE id=? AND owner=?");
+    sqlite3_bind_int64(group.get(), 1, group_id);
+    sqlite3_bind_text(group.get(), 2, owner.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(group.get()) != SQLITE_ROW) return SocialResult::not_found;
+    auto stmt = prepare(db.get(), "DELETE FROM group_members WHERE group_id=? AND user=?");
+    sqlite3_bind_int64(stmt.get(), 1, group_id);
+    sqlite3_bind_text(stmt.get(), 2, member.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("group member delete failed");
+    return sqlite3_changes(db.get()) == 1 ? SocialResult::ok : SocialResult::not_found;
+}
+
+std::vector<std::string> list_groups(const std::string& path, const std::string& user) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto stmt = prepare(db.get(), "SELECT CAST(g.id AS TEXT) || ':' || g.name FROM groups g "
+                                 "JOIN group_members m ON m.group_id=g.id WHERE m.user=? ORDER BY g.id");
+    sqlite3_bind_text(stmt.get(), 1, user.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::string> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+        result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
+    return result;
 }

@@ -131,3 +131,31 @@ void Server::auth(std::shared_ptr<Session> session, AccountAction action, std::s
         });
     });
 }
+
+SocialResult Server::add_friend(const std::string& user, const std::string& other) {
+    return ::add_friend(config_.accounts_db, user, other);
+}
+
+SocialResult Server::remove_friend(const std::string& user, const std::string& other) {
+    return ::remove_friend(config_.accounts_db, user, other);
+}
+
+std::vector<std::string> Server::friends(const std::string& user) {
+    return ::list_friends(config_.accounts_db, user);
+}
+
+SocialResult Server::create_group(const std::string& owner, const std::string& name, std::int64_t& id) {
+    return ::create_group(config_.accounts_db, owner, name, id);
+}
+
+SocialResult Server::add_group_member(std::int64_t id, const std::string& owner, const std::string& member) {
+    return ::add_group_member(config_.accounts_db, id, owner, member);
+}
+
+SocialResult Server::remove_group_member(std::int64_t id, const std::string& owner, const std::string& member) {
+    return ::remove_group_member(config_.accounts_db, id, owner, member);
+}
+
+std::vector<std::string> Server::groups(const std::string& user) {
+    return ::list_groups(config_.accounts_db, user);
+}

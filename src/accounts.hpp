@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <string>
+#include <vector>
 
 enum class AuthResult { ok, exists, invalid };
 enum class AccountAction { register_user, login, change_password };
@@ -10,3 +12,17 @@ AuthResult authenticate(const std::string& path, bool registering,
 AuthResult change_password(const std::string& path, const std::string& user,
                            const std::string& current_password, const std::string& new_password);
 std::string create_token();
+
+enum class SocialResult { ok, invalid, not_found, exists, unavailable };
+SocialResult add_friend(const std::string& path, const std::string& user,
+                        const std::string& other);
+SocialResult remove_friend(const std::string& path, const std::string& user,
+                           const std::string& other);
+std::vector<std::string> list_friends(const std::string& path, const std::string& user);
+SocialResult create_group(const std::string& path, const std::string& owner,
+                          const std::string& name, std::int64_t& group_id);
+SocialResult add_group_member(const std::string& path, std::int64_t group_id,
+                              const std::string& owner, const std::string& member);
+SocialResult remove_group_member(const std::string& path, std::int64_t group_id,
+                                 const std::string& owner, const std::string& member);
+std::vector<std::string> list_groups(const std::string& path, const std::string& user);
