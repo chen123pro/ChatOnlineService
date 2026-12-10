@@ -844,7 +844,7 @@ public final class ChatActivity extends Activity {
 
             @Override public void disconnected(String reason) { update(() -> finishSession(reason)); }
         });
-        connection.connect(address, number);
+        connection.connect(address, SERVER_PORT);
         entryStatus("正在建立 TLS 连接…", false);
     }
 
