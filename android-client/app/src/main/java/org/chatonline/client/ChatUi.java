@@ -16,10 +16,13 @@ import android.widget.TextView;
 final class ChatUi {
     static final int PAPER = 0xfff5f7f2;
     static final int WHITE = 0xffffffff;
+    static final int SURFACE = 0xfffbfcfa;
+    static final int SURFACE_ALT = 0xffeef3ee;
     static final int INK = 0xff172b23;
     static final int MUTED = 0xff506458;
     static final int LINE = 0xffd9e3d9;
     static final int FOREST = 0xff173f33;
+    static final int ACCENT = 0xff2f725c;
     static final int LIME = 0xffdaf5a9;
     static final int MINT = 0xffe5f1dd;
     static final int HINT = 0xffd4e8d7;
@@ -37,6 +40,7 @@ final class ChatUi {
     LinearLayout column() {
         LinearLayout view = new LinearLayout(context);
         view.setOrientation(LinearLayout.VERTICAL);
+        view.setClipToPadding(false);
         return view;
     }
 
@@ -61,6 +65,8 @@ final class ChatUi {
         view.setText(value);
         view.setTextSize(size);
         view.setTextColor(color);
+        view.setIncludeFontPadding(false);
+        view.setLineSpacing(dp(2), 1f);
         if (strong) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         return view;
     }
@@ -91,6 +97,7 @@ final class ChatUi {
         button.setMinWidth(dp(48));
         button.setMinimumWidth(dp(48));
         button.setBackground(ripple(primary ? FOREST : MINT, 14, 0));
+        button.setElevation(dp(1));
         pad(button, 16, 8, 16, 8);
         button.setOnClickListener(action);
         return button;
@@ -111,9 +118,9 @@ final class ChatUi {
         field.setInputType(type);
         field.setHint(hint);
         field.setMinimumHeight(dp(52));
-        field.setBackground(rounded(PAPER, 14, LINE));
+        field.setBackground(rounded(SURFACE, 14, LINE));
         field.setOnFocusChangeListener((view, focused) ->
-                field.setBackground(rounded(focused ? WHITE : PAPER, 14, focused ? FOREST : LINE)));
+                field.setBackground(rounded(focused ? WHITE : SURFACE, 14, focused ? ACCENT : LINE)));
         pad(field, 14, 9, 14, 9);
         return field;
     }

@@ -116,10 +116,10 @@ public final class ChatActivity extends Activity {
     private RememberedLogin.Entry remembered;
     private LinearLayout page, inbox, messages;
     private ScrollView messageScroll;
-    private EditText username, password, composer;
+    private EditText username, password, composer, conversationSearch;
     private CheckBox rememberPassword;
     private Button primary, secondary, send;
-    private TextView notice, chatNotice;
+    private TextView notice, chatNotice, inboxSummary;
     private Screen screen;
     private OnBackInvokedCallback backCallback;
     private AlertDialog activeDialog;
@@ -198,6 +198,7 @@ public final class ChatActivity extends Activity {
 
         LinearLayout hero = ui.column();
         hero.setBackground(ui.rounded(FOREST, 26, 0));
+        hero.setElevation(ui.dp(2));
         if (auth) {
             ui.pad(hero, 18, 16, 18, 16);
             LinearLayout brand = ui.row();
@@ -217,6 +218,7 @@ public final class ChatActivity extends Activity {
 
         LinearLayout card = ui.column();
         card.setBackground(ui.rounded(WHITE, 24, LINE));
+        card.setElevation(ui.dp(2));
         ui.pad(card, 18, 18, 18, 18);
         String heading = auth ? (signingUp ? "注册账户" : "登录账户") : "连接服务器";
         TextView title = ui.text(heading, 24, INK, true);
@@ -368,30 +370,43 @@ public final class ChatActivity extends Activity {
 
     private void buildInbox() {
         LinearLayout header = ui.column();
-        header.setBackgroundColor(FOREST);
+        header.setBackgroundColor(PAPER);
+        header.setElevation(ui.dp(2));
         ui.pad(header, 20, 14, 20, 20);
         LinearLayout bar = ui.row();
         bar.addView(ui.mark(), new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
-        TextView brand = ui.text("ChatOnline", 19, WHITE, true);
+        TextView brand = ui.text("ChatOnline", 19, INK, true);
         LinearLayout.LayoutParams brandSize = new LinearLayout.LayoutParams(0, -2, 1);
         brandSize.leftMargin = ui.dp(10);
         bar.addView(brand, brandSize);
         bar.addView(ui.button("账户", false, v -> showAccount()));
         ui.add(header, bar, 0);
-        TextView title = ui.text("会话", 35, WHITE, true);
+        TextView title = ui.text("会话", 32, INK, true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         ui.add(header, title, 15);
-        ui.add(header, ui.text("已登录 · " + account, 14, HINT, false), 2);
+        inboxSummary = ui.text(unreadSummary(), 13, MUTED, false);
+        ui.add(header, inboxSummary, 5);
+        ui.add(header, ui.text("已登录 · " + account, 14, MUTED, false), 2);
         ui.add(page, header, 0);
 
         LinearLayout tools = ui.row();
-        ui.pad(tools, 20, 12, 20, 10);
+        ui.pad(tools, 20, 14, 20, 10);
         TextView section = ui.text("在线私聊", 16, MUTED, true);
         tools.addView(section, new LinearLayout.LayoutParams(0, -2, 1));
         tools.addView(ui.button("好友", false, v -> showFriendsMenu()));
         tools.addView(ui.button("群组", false, v -> showGroupsMenu()));
         tools.addView(ui.button("＋ 新建私聊", true, v -> newConversation()));
         ui.add(page, tools, 0);
+
+        conversationSearch = ui.input("搜索会话或群组", USER_INPUT);
+        LinearLayout.LayoutParams searchSize = new LinearLayout.LayoutParams(-1, -2);
+        searchSize.setMargins(ui.dp(20), ui.dp(2), ui.dp(20), ui.dp(8));
+        page.addView(conversationSearch, searchSize);
+        conversationSearch.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+            public void onTextChanged(CharSequence text, int start, int before, int count) { refreshInbox(); }
+            public void afterTextChanged(Editable text) { }
+        });
 
         ScrollView scroll = new ScrollView(this);
         inbox = ui.column();
@@ -401,7 +416,15 @@ public final class ChatActivity extends Activity {
         refreshInbox();
     }
 
+    private String unreadSummary() {
+        int total = 0;
+        for (Conversation thread : conversations.values()) total += thread.unread;
+        for (GroupConversation group : groupConversations.values()) total += group.unread;
+        return total == 0 ? "所有消息都已读" : total + " 条未读消息";
+    }
+
     private void refreshInbox() {
+        if (inboxSummary != null) inboxSummary.setText(unreadSummary());
         inbox.removeAllViews();
         if (conversations.isEmpty() && groupConversations.isEmpty()) {
             LinearLayout empty = ui.column();
@@ -412,16 +435,37 @@ public final class ChatActivity extends Activity {
             ui.add(inbox, empty, 2);
             return;
         }
+        String query = conversationSearch == null ? "" : value(conversationSearch).trim().toLowerCase(java.util.Locale.ROOT);
         ArrayList<Conversation> ordered = new ArrayList<>(conversations.values());
         Collections.reverse(ordered);
         ordered.sort(Comparator.comparingInt((Conversation item) -> item.unread == 0 ? 1 : 0));
-        for (Conversation thread : ordered) ui.add(inbox, conversationRow(thread), 8);
-        for (GroupConversation group : groupConversations.values()) ui.add(inbox, groupRow(group), 8);
+        int visible = 0;
+        for (Conversation thread : ordered) {
+            if (!query.isEmpty() && !thread.user.toLowerCase(java.util.Locale.ROOT).contains(query)) continue;
+            ui.add(inbox, conversationRow(thread), 8);
+            visible++;
+        }
+        for (GroupConversation group : groupConversations.values()) {
+            if (!query.isEmpty() && !group.name.toLowerCase(java.util.Locale.ROOT).contains(query)) continue;
+            ui.add(inbox, groupRow(group), 8);
+            visible++;
+        }
+        if (visible == 0) {
+            LinearLayout empty = ui.column();
+            ui.pad(empty, 18, 20, 18, 20);
+            empty.setGravity(Gravity.CENTER_HORIZONTAL);
+            empty.setBackground(ui.rounded(WHITE, 18, LINE));
+            ui.add(empty, ui.text(query.isEmpty() ? "暂无会话" : "没有找到匹配的会话", 18, INK, true), 0);
+            ui.add(empty, ui.text(query.isEmpty() ? "开始一段私聊，或创建一个群组" : "请尝试搜索其他用户名或群组", 14, MUTED, false), 7);
+            ui.add(inbox, empty, 10);
+        }
     }
 
     private View conversationRow(Conversation thread) {
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
+        row.setElevation(ui.dp(1));
+        row.setMinimumHeight(ui.dp(76));
         ui.pad(row, 12, 10, 12, 10);
         row.addView(ui.avatar(thread.user, 46));
         LinearLayout info = ui.column();
@@ -451,6 +495,8 @@ public final class ChatActivity extends Activity {
     private View groupRow(GroupConversation group) {
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
+        row.setElevation(ui.dp(1));
+        row.setMinimumHeight(ui.dp(76));
         ui.pad(row, 12, 10, 12, 10);
         row.addView(ui.avatar(group.name, 46));
         LinearLayout info = ui.column();
@@ -963,6 +1009,7 @@ public final class ChatActivity extends Activity {
     private void buildGroupChat() {
         LinearLayout header = ui.row();
         header.setBackgroundColor(WHITE);
+        header.setElevation(ui.dp(3));
         ui.pad(header, 12, 8, 16, 8);
         Button back = ui.button("‹", false, v -> returnToInbox());
         back.setTextSize(27);
@@ -986,7 +1033,8 @@ public final class ChatActivity extends Activity {
         divider();
 
         LinearLayout footer = ui.column();
-        footer.setBackgroundColor(WHITE);
+        footer.setBackgroundColor(SURFACE);
+        footer.setElevation(ui.dp(4));
         ui.pad(footer, 12, 8, 12, 10);
         chatNotice = feedback();
         ui.add(footer, chatNotice, 0);
@@ -1019,6 +1067,7 @@ public final class ChatActivity extends Activity {
             line.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             LinearLayout bubble = ui.column();
             bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
+            bubble.setElevation(ui.dp(1));
             ui.pad(bubble, 13, 8, 13, 8);
             TextView content = ui.text(message.text, 16, INK, false);
             content.setMaxWidth(ui.dp(Math.max(120, Math.min(400,
@@ -1079,6 +1128,7 @@ public final class ChatActivity extends Activity {
     private void buildChat() {
         LinearLayout header = ui.row();
         header.setBackgroundColor(WHITE);
+        header.setElevation(ui.dp(3));
         ui.pad(header, 12, 8, 16, 8);
         Button back = ui.button("‹", false, v -> returnToInbox());
         back.setTextSize(27);
@@ -1113,7 +1163,8 @@ public final class ChatActivity extends Activity {
         divider();
 
         LinearLayout footer = ui.column();
-        footer.setBackgroundColor(WHITE);
+        footer.setBackgroundColor(SURFACE);
+        footer.setElevation(ui.dp(4));
         ui.pad(footer, 12, 8, 12, 10);
         chatNotice = feedback();
         ui.add(footer, chatNotice, 0);
@@ -1162,6 +1213,7 @@ public final class ChatActivity extends Activity {
             line.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             LinearLayout bubble = ui.column();
             bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
+            bubble.setElevation(ui.dp(1));
             ui.pad(bubble, 13, 8, 13, 8);
             TextView content = ui.text(message.text, 16, INK, false);
             int available = getResources().getConfiguration().screenWidthDp;
