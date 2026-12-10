@@ -34,6 +34,10 @@ public:
     SocialResult remove_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     std::vector<std::string> groups(const std::string& user);
     std::vector<std::string> group_members(std::int64_t id);
+    void store_chat_message(const std::string& sender, const std::string& recipient,
+                            std::int64_t group_id, const std::string& text);
+    std::vector<ChatMessage> chat_history(const std::string& user, const std::string& peer,
+                                          std::int64_t group_id);
     void store_message(const std::string& recipient, const std::string& sender,
                        std::int64_t group_id, const std::string& text);
     void deliver_pending(std::shared_ptr<Session> session, const std::string& user);

@@ -18,6 +18,9 @@
 | `group_add` / `group_remove` | `token`、`group_id`、`user` | `{"status":"ok"}` |
 | `groups` | `token` | `{"status":"ok","groups":["1:群组名"]}` |
 | `group_send` | `token`、`group_id`、`text` | `{"status":"queued"}` |
+| `history` | `token`、`peer` 或 `group_id` | `{"status":"ok","messages":[{"from":"alice","text":"你好","time":1710000000}]}` |
+
+在线目标用户收到好友申请时，服务端会异步推送 `{"event":"friend_request","from":"alice"}`；离线期间的申请保存在账号数据库中，目标用户可通过 `friend_requests` 查询。
 
 例如登录请求为 `{"op":"login","user":"alice","password":"<password>"}`。用户名区分大小写，限 1–32 个 ASCII 字母、数字或下划线；密码限 12–128 个 UTF-8 字节，正文限 1–4096 个 UTF-8 字节。token 是服务端随机生成的 256 位值，仅当前连接有效。一个账号可以同时登录多个连接，每个连接拥有独立 token。
 

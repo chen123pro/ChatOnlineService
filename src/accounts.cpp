@@ -116,6 +116,12 @@ void initialize_accounts(const std::string& path) {
         "name TEXT NOT NULL, owner TEXT NOT NULL REFERENCES accounts(name));"
         "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL REFERENCES groups(id)"
         ",user TEXT NOT NULL REFERENCES accounts(name), PRIMARY KEY(group_id,user));";
+    const char* history =
+        "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "sender TEXT NOT NULL, recipient TEXT NOT NULL DEFAULT '', group_id INTEGER NOT NULL DEFAULT 0,"
+        "text TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));"
+        "CREATE INDEX IF NOT EXISTS chat_messages_direct ON chat_messages(sender,recipient,id);"
+        "CREATE INDEX IF NOT EXISTS chat_messages_group ON chat_messages(group_id,id);";
     const char* messages =
         "CREATE TABLE IF NOT EXISTS pending_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "recipient TEXT NOT NULL REFERENCES accounts(name), sender TEXT NOT NULL REFERENCES accounts(name),"
@@ -124,6 +130,7 @@ void initialize_accounts(const std::string& path) {
         "CREATE INDEX IF NOT EXISTS pending_messages_recipient ON pending_messages(recipient,id);";
     if (sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK
         || sqlite3_exec(db.get(), social, nullptr, nullptr, nullptr) != SQLITE_OK
+        || sqlite3_exec(db.get(), history, nullptr, nullptr, nullptr) != SQLITE_OK
         || sqlite3_exec(db.get(), messages, nullptr, nullptr, nullptr) != SQLITE_OK)
         throw std::runtime_error("account schema initialization failed");
 }
@@ -168,6 +175,46 @@ std::string create_token() {
     token.reserve(bytes.size() * 2);
     for (auto byte : bytes) { token += hex[byte >> 4]; token += hex[byte & 15]; }
     return token;
+}
+
+void store_chat_message(const std::string& path, const std::string& sender,
+                        const std::string& recipient, std::int64_t group_id,
+                        const std::string& text) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto stmt = prepare(db.get(), "INSERT INTO chat_messages(sender,recipient,group_id,text) VALUES(?,?,?,?)");
+    sqlite3_bind_text(stmt.get(), 1, sender.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt.get(), 3, group_id);
+    sqlite3_bind_text(stmt.get(), 4, text.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("chat history write failed");
+}
+
+std::vector<ChatMessage> list_chat_messages(const std::string& path, const std::string& user,
+                                            const std::string& peer, std::int64_t group_id,
+                                            unsigned limit) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    const char* sql = group_id > 0
+        ? "SELECT id,group_id,created_at,sender,text FROM chat_messages WHERE group_id=? ORDER BY id DESC LIMIT ?"
+        : "SELECT id,group_id,created_at,sender,text FROM chat_messages WHERE group_id=0 AND "
+          "((sender=? AND recipient=?) OR (sender=? AND recipient=?)) ORDER BY id DESC LIMIT ?";
+    auto stmt = prepare(db.get(), sql);
+    int index = 1;
+    if (group_id > 0) sqlite3_bind_int64(stmt.get(), index++, group_id);
+    else {
+        sqlite3_bind_text(stmt.get(), index++, user.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), index++, peer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), index++, peer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), index++, user.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int(stmt.get(), index, static_cast<int>(std::min(limit, 100u)));
+    std::vector<ChatMessage> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+        result.push_back({sqlite3_column_int64(stmt.get(), 0), sqlite3_column_int64(stmt.get(), 1),
+                            sqlite3_column_int64(stmt.get(), 2),
+                            reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 3)),
+                            reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 4))});
+    std::reverse(result.begin(), result.end());
+    return result;
 }
 
 SocialResult add_friend(const std::string& path, const std::string& user, const std::string& other) {

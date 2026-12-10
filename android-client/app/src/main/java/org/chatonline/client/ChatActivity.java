@@ -66,7 +66,8 @@ public final class ChatActivity extends Activity {
     private enum Screen { CONNECT, AUTH, INBOX, CHAT, GROUP_CHAT }
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
-        FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
+        FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND,
+        HISTORY_CHAT, HISTORY_GROUP }
 
     private static final class Message {
         final String text;
@@ -77,6 +78,12 @@ public final class ChatActivity extends Activity {
             this.text = text;
             this.outgoing = outgoing;
         }
+
+        Message(String text, boolean outgoing, long seconds) {
+            this.text = text;
+            this.outgoing = outgoing;
+            this.time.setTime(seconds * 1000L);
+        }
     }
 
     private static final class Conversation {
@@ -85,6 +92,7 @@ public final class ChatActivity extends Activity {
         int unread;
         String draft = "";
         String error = "";
+        boolean historyLoaded;
 
         Conversation(String user) { this.user = user; }
     }
@@ -96,6 +104,7 @@ public final class ChatActivity extends Activity {
         int unread;
         String draft = "";
         String error = "";
+        boolean historyLoaded;
 
         GroupConversation(long id, String name) { this.id = id; this.name = name; }
     }
@@ -762,6 +771,39 @@ public final class ChatActivity extends Activity {
             showFriendRequests(frame.optJSONArray("requests"));
             return;
         }
+        if (request == Request.HISTORY_CHAT || request == Request.HISTORY_GROUP) {
+            JSONArray history = frame.optJSONArray("messages");
+            if ("ok".equals(status) && history != null) {
+                if (request == Request.HISTORY_CHAT && selected != null) {
+                    selected.messages.clear();
+                    for (int i = 0; i < history.length(); ++i) {
+                        JSONObject item = history.optJSONObject(i);
+                        if (item == null) continue;
+                        String from = item.optString("from");
+                        selected.messages.addLast(new Message(item.optString("text"),
+                                account.equals(from), item.optLong("time")));
+                    }
+                    selected.historyLoaded = true;
+                    refreshMessages(true);
+                } else if (request == Request.HISTORY_GROUP && selectedGroup != null) {
+                    selectedGroup.messages.clear();
+                    for (int i = 0; i < history.length(); ++i) {
+                        JSONObject item = history.optJSONObject(i);
+                        if (item == null) continue;
+                        String from = item.optString("from");
+                        String text = account.equals(from) ? item.optString("text")
+                                : from + "：" + item.optString("text");
+                        selectedGroup.messages.addLast(new Message(text, account.equals(from),
+                                item.optLong("time")));
+                    }
+                    selectedGroup.historyLoaded = true;
+                    refreshGroupMessages(true);
+                }
+            } else if (!"ok".equals(status)) {
+                Toast.makeText(this, statusText(status), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (request == Request.GROUPS) {
             JSONArray groups = frame.optJSONArray("groups");
             if (pendingGroupAction != null) {
@@ -895,6 +937,8 @@ public final class ChatActivity extends Activity {
         selected = thread;
         thread.unread = 0;
         show(Screen.CHAT);
+        if (!thread.historyLoaded)
+            requestSocial(Request.HISTORY_CHAT, json("op", "history", "token", token, "peer", thread.user));
     }
 
     private void openGroup(long id, String name) {
@@ -905,6 +949,15 @@ public final class ChatActivity extends Activity {
         }
         selectedGroup.unread = 0;
         show(Screen.GROUP_CHAT);
+        if (!selectedGroup.historyLoaded) {
+            JSONObject history = json("op", "history", "token", token);
+            try {
+                history.put("group_id", id);
+                requestSocial(Request.HISTORY_GROUP, history);
+            } catch (JSONException e) {
+                Toast.makeText(this, "历史记录请求格式错误", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void buildGroupChat() {
@@ -1274,6 +1327,10 @@ public final class ChatActivity extends Activity {
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
+            if (!token.isEmpty() && "friend_request".equals(frame.optString("event"))) {
+                Toast.makeText(this, from + " 发来了好友请求", Toast.LENGTH_LONG).show();
+                return;
+            }
             if (!token.isEmpty() && "group_message".equals(frame.optString("event"))) {
                 long groupId = frame.optLong("group_id");
                 GroupConversation group = groupThread(groupId);
@@ -1343,6 +1400,8 @@ public final class ChatActivity extends Activity {
             case GROUP_REMOVE:
             case GROUPS:
             case GROUP_SEND:
+            case HISTORY_CHAT:
+            case HISTORY_GROUP:
                 completeSocial(request, frame);
                 break;
         }

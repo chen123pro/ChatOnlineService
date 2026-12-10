@@ -41,6 +41,21 @@ struct PendingMessage {
     std::string sender;
     std::string text;
 };
+struct ChatMessage {
+    std::int64_t id;
+    std::int64_t group_id;
+    std::int64_t created_at;
+    std::string sender;
+    std::string text;
+};
+void store_chat_message(const std::string& path, const std::string& sender,
+                        const std::string& recipient, std::int64_t group_id,
+                        const std::string& text);
+std::vector<ChatMessage> list_chat_messages(const std::string& path,
+                                            const std::string& user,
+                                            const std::string& peer,
+                                            std::int64_t group_id,
+                                            unsigned limit);
 void store_pending_message(const std::string& path, const std::string& recipient,
                            const std::string& sender, std::int64_t group_id,
                            const std::string& text);

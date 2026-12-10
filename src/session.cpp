@@ -126,7 +126,7 @@ void Session::request(const json& doc) {
         && op != "friend_accept" && op != "friend_reject"
         && op != "group_create" && op != "group_add" && op != "group_remove"
         && op != "group_send"
-        && op != "groups") { reply("invalid_request"); return; }
+        && op != "groups" && op != "history") { reply("invalid_request"); return; }
     auto supplied = field(doc, "token");
     if (user_.empty() || supplied.size() != token_.size()
         || CRYPTO_memcmp(supplied.data(), token_.data(), token_.size()) != 0) {
@@ -152,6 +152,10 @@ void Session::request(const json& doc) {
                 : (op == "friend_accept" ? server_.accept_friend_request(user_, other)
                                           : server_.reject_friend_request(user_, other));
             reply(social_status(result));
+            if (op == "friend_request" && result == SocialResult::ok) {
+                for (const auto& recipient : server_.lookup_all(other))
+                    recipient->enqueue(Json{{"event", "friend_request"}, {"from", user_}});
+            }
             return;
         }
         if (op == "friend_requests") {
@@ -185,6 +189,27 @@ void Session::request(const json& doc) {
             reply(Json{{"status", "ok"}, {"groups", server_.groups(user_)}});
             return;
         }
+        if (op == "history") {
+            auto group_id = doc.value("group_id", static_cast<std::int64_t>(0));
+            auto peer = field(doc, "peer");
+            if ((group_id > 0 && !peer.empty()) || (group_id <= 0 && !valid_user(peer))) {
+                reply("invalid_request");
+                return;
+            }
+            if (group_id > 0) {
+                auto members = server_.group_members(group_id);
+                if (std::find(members.begin(), members.end(), user_) == members.end()) {
+                    reply("not_found");
+                    return;
+                }
+            }
+            Json messages = Json::array();
+            for (const auto& message : server_.chat_history(user_, peer, group_id))
+                messages.push_back(Json{{"from", message.sender}, {"text", message.text},
+                                        {"time", message.created_at}});
+            reply(Json{{"status", "ok"}, {"messages", messages}});
+            return;
+        }
         if (op == "group_send") {
             auto id = doc.value("group_id", static_cast<std::int64_t>(0));
             auto text = field(doc, "text");
@@ -197,6 +222,7 @@ void Session::request(const json& doc) {
                 reply("not_found");
                 return;
             }
+            server_.store_chat_message(user_, "", id, text);
             unsigned delivered = 0;
             unsigned stored = 0;
             for (const auto& member : members) {
@@ -240,6 +266,13 @@ void Session::request(const json& doc) {
     auto to = field(doc, "to");
     auto text = field(doc, "text");
     if (!valid_user(to) || text.empty() || text.size() > 4096) { reply("invalid_request"); return; }
+    try {
+        server_.store_chat_message(user_, to, 0, text);
+    } catch (const std::exception& e) {
+        record(Level::error, "chat_history_error", {{"conn", id_}, {"reason", e.what()}});
+        reply("unavailable");
+        return;
+    }
     auto recipients = server_.lookup_all(to);
     if (recipients.empty()) {
         try {
