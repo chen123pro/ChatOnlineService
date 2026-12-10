@@ -252,3 +252,13 @@ std::vector<std::string> list_groups(const std::string& path, const std::string&
         result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
     return result;
 }
+
+std::vector<std::string> list_group_members(const std::string& path, std::int64_t group_id) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto stmt = prepare(db.get(), "SELECT user FROM group_members WHERE group_id=? ORDER BY user");
+    sqlite3_bind_int64(stmt.get(), 1, group_id);
+    std::vector<std::string> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+        result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
+    return result;
+}

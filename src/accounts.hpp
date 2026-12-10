@@ -26,3 +26,4 @@ SocialResult add_group_member(const std::string& path, std::int64_t group_id,
 SocialResult remove_group_member(const std::string& path, std::int64_t group_id,
                                  const std::string& owner, const std::string& member);
 std::vector<std::string> list_groups(const std::string& path, const std::string& user);
+std::vector<std::string> list_group_members(const std::string& path, std::int64_t group_id);

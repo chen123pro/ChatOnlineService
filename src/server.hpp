@@ -27,6 +27,7 @@ public:
     SocialResult add_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     SocialResult remove_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     std::vector<std::string> groups(const std::string& user);
+    std::vector<std::string> group_members(std::int64_t id);
 private:
     struct AuthWork {
         unsigned jobs = 0;

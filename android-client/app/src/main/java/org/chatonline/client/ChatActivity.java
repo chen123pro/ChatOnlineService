@@ -63,7 +63,7 @@ public final class ChatActivity extends Activity {
 
     private enum Screen { CONNECT, AUTH, INBOX, CHAT }
     private enum Request { REGISTER, LOGIN, SEND, CHANGE_PASSWORD,
-        FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS }
+        FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
 
     private static final class Message {
         final String text;
@@ -581,10 +581,12 @@ public final class ChatActivity extends Activity {
 
     private void showGroupsMenu() {
         new AlertDialog.Builder(this).setTitle("群组")
-                .setItems(new String[]{"查看群组", "创建群组", "添加成员", "移除成员"}, (dialog, which) -> {
+                .setItems(new String[]{"查看群组", "创建群组", "添加成员", "移除成员", "发送消息"}, (dialog, which) -> {
                     if (which == 0) requestSocial(Request.GROUPS, json("op", "groups", "token", token));
                     else if (which == 1) promptGroupCreate();
-                    else promptGroupMember(which == 2 ? Request.GROUP_ADD : Request.GROUP_REMOVE);
+                    else if (which == 2 || which == 3)
+                        promptGroupMember(which == 2 ? Request.GROUP_ADD : Request.GROUP_REMOVE);
+                    else promptGroupMessage();
                 }).show();
     }
 
@@ -625,6 +627,33 @@ public final class ChatActivity extends Activity {
                     "token", token, "user", member);
             try { requestJson.put("group_id", group); } catch (JSONException e) { entryStatus("请求格式错误", true); return; }
             requestSocial(request, requestJson);
+        });
+    }
+
+    private void promptGroupMessage() {
+        LinearLayout form = ui.column();
+        ui.pad(form, 22, 8, 22, 0);
+        EditText id = ui.input("群组编号", InputType.TYPE_CLASS_NUMBER);
+        EditText message = ui.input("输入群消息", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        message.setSingleLine(false);
+        message.setMaxLines(4);
+        field(form, "群组编号", id, 8);
+        field(form, "消息", message, 8);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("发送群消息").setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("发送", null).create();
+        showDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            long group;
+            try { group = Long.parseLong(value(id).trim()); } catch (NumberFormatException e) { group = 0; }
+            String text = value(message);
+            if (group <= 0 || text.isEmpty() || byteLength(text) > 4096) {
+                message.setError("请输入有效群组编号和不超过 4096 字节的消息");
+                return;
+            }
+            dialog.dismiss();
+            JSONObject requestJson = json("op", "group_send", "token", token, "text", text);
+            try { requestJson.put("group_id", group); } catch (JSONException e) { return; }
+            requestSocial(Request.GROUP_SEND, requestJson);
         });
     }
 
@@ -938,6 +967,10 @@ public final class ChatActivity extends Activity {
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
+            if (!token.isEmpty() && "group_message".equals(frame.optString("event"))) {
+                Toast.makeText(this, "群组 " + frame.optLong("group_id") + " · " + from + "："
+                        + frame.optString("text"), Toast.LENGTH_LONG).show();
+            }
             if (!token.isEmpty() && "message".equals(frame.optString("event")) && USERNAME.matcher(from).matches()) {
                 Conversation thread = thread(from);
                 if (selected != thread) thread.unread = Math.min(100, thread.unread + 1);
@@ -987,6 +1020,7 @@ public final class ChatActivity extends Activity {
             case GROUP_ADD:
             case GROUP_REMOVE:
             case GROUPS:
+            case GROUP_SEND:
                 completeSocial(request, frame);
                 break;
         }

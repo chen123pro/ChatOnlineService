@@ -119,6 +119,7 @@ void Session::request(const json& doc) {
     if (op != "send" && op != "ping" && op != "change_password"
         && op != "friend_add" && op != "friend_remove" && op != "friends"
         && op != "group_create" && op != "group_add" && op != "group_remove"
+        && op != "group_send"
         && op != "groups") { reply("invalid_request"); return; }
     auto supplied = field(doc, "token");
     if (user_.empty() || supplied.size() != token_.size()
@@ -162,6 +163,32 @@ void Session::request(const json& doc) {
         }
         if (op == "groups") {
             reply(Json{{"status", "ok"}, {"groups", server_.groups(user_)}});
+            return;
+        }
+        if (op == "group_send") {
+            auto id = doc.value("group_id", static_cast<std::int64_t>(0));
+            auto text = field(doc, "text");
+            if (id <= 0 || text.empty() || text.size() > 4096) {
+                reply("invalid_request");
+                return;
+            }
+            auto members = server_.group_members(id);
+            if (std::find(members.begin(), members.end(), user_) == members.end()) {
+                reply("not_found");
+                return;
+            }
+            unsigned delivered = 0;
+            for (const auto& member : members) {
+                if (member == user_) continue;
+                auto recipient = server_.lookup(member);
+                if (recipient && recipient->enqueue({{"event", "group_message"},
+                                                     {"group_id", id}, {"from", user_}, {"text", text}}))
+                    ++delivered;
+            }
+            record(Level::debug, "group_message_queued", {{"conn", id_},
+                                                            {"group_id", id},
+                                                            {"delivered", delivered}});
+            reply(delivered == 0 ? "offline" : "queued");
             return;
         }
     } catch (const std::exception& e) {

@@ -159,3 +159,7 @@ SocialResult Server::remove_group_member(std::int64_t id, const std::string& own
 std::vector<std::string> Server::groups(const std::string& user) {
     return ::list_groups(config_.accounts_db, user);
 }
+
+std::vector<std::string> Server::group_members(std::int64_t id) {
+    return ::list_group_members(config_.accounts_db, id);
+}
