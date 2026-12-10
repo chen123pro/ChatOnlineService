@@ -63,7 +63,7 @@ public final class ChatActivity extends Activity {
     private static final int SERVER_PORT = 8888;
     private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
-    private enum Screen { CONNECT, AUTH, INBOX, CHAT, GROUP_CHAT }
+    private enum Screen { CONNECT, AUTH, INBOX, CONTACTS, DISCOVER, ME, CHAT, GROUP_CHAT }
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
         FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND,
@@ -177,6 +177,9 @@ public final class ChatActivity extends Activity {
             case CONNECT: buildEntry(false); break;
             case AUTH: buildEntry(true); break;
             case INBOX: buildInbox(); break;
+            case CONTACTS: buildContacts(); break;
+            case DISCOVER: buildDiscover(); break;
+            case ME: buildMe(); break;
             case CHAT: buildChat(); break;
             case GROUP_CHAT: buildGroupChat(); break;
         }
@@ -413,7 +416,132 @@ public final class ChatActivity extends Activity {
         ui.pad(inbox, 20, 0, 20, 18);
         scroll.addView(inbox, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addBottomNav(Screen.INBOX);
         refreshInbox();
+    }
+
+    private TextView navItem(String label, Screen target, Screen active) {
+        TextView item = ui.text(label, 12, target == active ? FOREST : MUTED, target == active);
+        item.setGravity(Gravity.CENTER);
+        item.setMinHeight(ui.dp(56));
+        item.setBackground(ui.rounded(target == active ? MINT : WHITE, 14, 0));
+        item.setOnClickListener(v -> { if (screen != target) show(target); });
+        return item;
+    }
+
+    private void addBottomNav(Screen active) {
+        LinearLayout nav = ui.row();
+        nav.setGravity(Gravity.CENTER);
+        nav.setBackgroundColor(WHITE);
+        nav.setElevation(ui.dp(5));
+        ui.pad(nav, 10, 6, 10, 8);
+        for (Screen target : new Screen[]{Screen.INBOX, Screen.CONTACTS, Screen.DISCOVER, Screen.ME}) {
+            String label = target == Screen.INBOX ? "微信\n会话" : target == Screen.CONTACTS ? "通讯录" :
+                    target == Screen.DISCOVER ? "发现" : "我";
+            nav.addView(navItem(label, target, active), new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        page.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void buildContacts() {
+        LinearLayout header = ui.column();
+        header.setBackgroundColor(PAPER);
+        ui.pad(header, 20, 18, 20, 14);
+        ui.add(header, ui.text("通讯录", 30, INK, true), 0);
+        ui.add(header, ui.text("好友与群聊都在这里", 14, MUTED, false), 5);
+        page.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout content = ui.column();
+        ui.pad(content, 20, 12, 20, 18);
+        ui.add(content, ui.button("新的朋友", false, v -> requestSocial(Request.FRIEND_REQUESTS,
+                json("op", "friend_requests", "token", token))), 0);
+        ui.add(content, ui.button("添加好友", true, v -> promptFriend("发送好友请求", Request.FRIEND_REQUEST)), 8);
+        ui.add(content, ui.text("我的好友", 15, MUTED, true), 22);
+        if (conversations.isEmpty()) {
+            ui.add(content, ui.text("还没有好友会话", 15, INK, true), 8);
+            ui.add(content, ui.text("添加好友后，可以在这里快速发起聊天", 14, MUTED, false), 4);
+        } else {
+            for (Conversation thread : conversations.values()) ui.add(content, contactRow(thread), 8);
+        }
+        ui.add(content, ui.text("群聊", 15, MUTED, true), 22);
+        if (groupConversations.isEmpty()) ui.add(content, ui.text("还没有加入群聊", 14, MUTED, false), 8);
+        else for (GroupConversation group : groupConversations.values()) ui.add(content, groupRow(group), 8);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addBottomNav(Screen.CONTACTS);
+    }
+
+    private View contactRow(Conversation thread) {
+        LinearLayout row = ui.row();
+        row.setBackground(ui.ripple(WHITE, 16, LINE));
+        row.setElevation(ui.dp(1));
+        ui.pad(row, 12, 12, 12, 12);
+        row.addView(ui.avatar(thread.user, 44));
+        LinearLayout info = ui.column();
+        ui.pad(info, 12, 0, 0, 0);
+        ui.add(info, ui.text(thread.user, 16, INK, true), 0);
+        ui.add(info, ui.text("点击发起聊天", 13, MUTED, false), 4);
+        row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(v -> openChat(thread));
+        return row;
+    }
+
+    private void buildDiscover() {
+        LinearLayout header = ui.column();
+        header.setBackgroundColor(PAPER);
+        ui.pad(header, 20, 18, 20, 14);
+        ui.add(header, ui.text("发现", 30, INK, true), 0);
+        ui.add(header, ui.text("探索聊天中的更多能力", 14, MUTED, false), 5);
+        page.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout content = ui.column();
+        ui.pad(content, 20, 14, 20, 18);
+        addFeatureCard(content, "新的朋友", "处理好友申请", v -> requestSocial(Request.FRIEND_REQUESTS,
+                json("op", "friend_requests", "token", token)));
+        addFeatureCard(content, "群聊管理", "创建群聊或管理群成员", v -> showGroupsMenu());
+        addFeatureCard(content, "消息搜索", "在当前会话列表中快速查找", v -> show(Screen.INBOX));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addBottomNav(Screen.DISCOVER);
+    }
+
+    private void addFeatureCard(LinearLayout parent, String title, String subtitle, View.OnClickListener action) {
+        LinearLayout card = ui.column();
+        card.setBackground(ui.ripple(WHITE, 18, LINE));
+        card.setElevation(ui.dp(1));
+        ui.pad(card, 16, 14, 16, 14);
+        ui.add(card, ui.text(title, 16, INK, true), 0);
+        ui.add(card, ui.text(subtitle, 13, MUTED, false), 5);
+        card.setOnClickListener(action);
+        ui.add(parent, card, 10);
+    }
+
+    private void buildMe() {
+        LinearLayout header = ui.column();
+        header.setBackgroundColor(PAPER);
+        ui.pad(header, 20, 18, 20, 14);
+        ui.add(header, ui.text("我", 30, INK, true), 0);
+        ui.add(header, ui.text("账号与应用设置", 14, MUTED, false), 5);
+        page.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout content = ui.column();
+        ui.pad(content, 20, 14, 20, 18);
+        LinearLayout profile = ui.row();
+        profile.setBackground(ui.rounded(WHITE, 20, LINE));
+        profile.setElevation(ui.dp(1));
+        ui.pad(profile, 18, 16, 18, 16);
+        profile.addView(ui.avatar(account, 56));
+        LinearLayout identity = ui.column();
+        ui.pad(identity, 14, 0, 0, 0);
+        ui.add(identity, ui.text(account, 19, INK, true), 0);
+        ui.add(identity, ui.text("ChatOnline 账号", 13, MUTED, false), 5);
+        profile.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.add(content, profile, 0);
+        ui.add(content, ui.button("账号与安全", false, v -> showAccount()), 14);
+        ui.add(content, ui.button("退出登录", false, v -> showAccount()), 8);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addBottomNav(Screen.ME);
     }
 
     private String unreadSummary() {
@@ -1534,6 +1662,9 @@ public final class ChatActivity extends Activity {
         switch (screen) {
             case CHAT: returnToInbox(); break;
             case GROUP_CHAT: returnToInbox(); break;
+            case CONTACTS: show(Screen.INBOX); break;
+            case DISCOVER: show(Screen.INBOX); break;
+            case ME: show(Screen.INBOX); break;
             case INBOX: showAccount(); break;
             case AUTH: connection.close(); break;
             case CONNECT: super.onBackPressed(); break;
