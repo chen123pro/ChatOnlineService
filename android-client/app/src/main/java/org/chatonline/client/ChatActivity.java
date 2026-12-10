@@ -9,6 +9,8 @@ import android.content.res.ColorStateList;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -62,7 +64,7 @@ public final class ChatActivity extends Activity {
     private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
     private enum Screen { CONNECT, AUTH, INBOX, CHAT }
-    private enum Request { REGISTER, LOGIN, SEND, CHANGE_PASSWORD,
+    private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND }
 
     private static final class Message {
@@ -103,6 +105,8 @@ public final class ChatActivity extends Activity {
     private Conversation selected, pendingThread;
     private ChatConnection connection;
     private Request pending;
+    private Handler heartbeatHandler;
+    private final Runnable heartbeat = this::sendHeartbeat;
     private int generation;
     private String address, endpointPort, account = "", token = "", pendingText = "";
     private String entryMessage = "";
@@ -112,6 +116,7 @@ public final class ChatActivity extends Activity {
         super.onCreate(saved);
         ui = new ChatUi(this);
         rememberedLogin = new RememberedLogin(this);
+        heartbeatHandler = new Handler(Looper.getMainLooper());
         address = SERVER_ADDRESS;
         endpointPort = Integer.toString(SERVER_PORT);
 
@@ -667,6 +672,23 @@ public final class ChatActivity extends Activity {
         }
     }
 
+    private void startHeartbeat() {
+        heartbeatHandler.removeCallbacks(heartbeat);
+        heartbeatHandler.postDelayed(heartbeat, 60_000L);
+    }
+
+    private void sendHeartbeat() {
+        if (connection != null && !token.isEmpty() && pending == null) {
+            try {
+                connection.send(json("op", "ping", "token", token));
+                pending = Request.PING;
+            } catch (IllegalArgumentException | IllegalStateException ignored) {
+                // The connection callback reports the actual disconnect reason.
+            }
+        }
+        if (connection != null) heartbeatHandler.postDelayed(heartbeat, 60_000L);
+    }
+
     private void completeSocial(Request request, JSONObject frame) {
         String status = frame.optString("status");
         if (request == Request.FRIENDS || request == Request.GROUPS) {
@@ -1000,6 +1022,7 @@ public final class ChatActivity extends Activity {
                 String sessionToken = frame.optString("token");
                 if ("ok".equals(status) && !sessionToken.isEmpty()) {
                     token = sessionToken;
+                    startHeartbeat();
                     rememberAccount = rememberPassword.isChecked();
                     if (rememberAccount) saveRemembered(value(password), false);
                     remembered = null;
@@ -1012,6 +1035,8 @@ public final class ChatActivity extends Activity {
                 break;
             case CHANGE_PASSWORD:
                 if (passwordChange != null) passwordChange.complete(status);
+                break;
+            case PING:
                 break;
             case FRIEND_ADD:
             case FRIEND_REMOVE:
@@ -1061,6 +1086,7 @@ public final class ChatActivity extends Activity {
 
     private void finishSession(String reason) {
         ++generation;
+        heartbeatHandler.removeCallbacks(heartbeat);
         boolean changeUnconfirmed = pending == Request.CHANGE_PASSWORD;
         if (activeDialog != null) activeDialog.dismiss();
         hideKeyboard();
@@ -1128,6 +1154,7 @@ public final class ChatActivity extends Activity {
 
     @Override protected void onDestroy() {
         ++generation;
+        heartbeatHandler.removeCallbacks(heartbeat);
         if (activeDialog != null) activeDialog.dismiss();
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);

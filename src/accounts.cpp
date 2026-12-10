@@ -113,8 +113,15 @@ void initialize_accounts(const std::string& path) {
         "name TEXT NOT NULL, owner TEXT NOT NULL REFERENCES accounts(name));"
         "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL REFERENCES groups(id)"
         ",user TEXT NOT NULL REFERENCES accounts(name), PRIMARY KEY(group_id,user));";
+    const char* messages =
+        "CREATE TABLE IF NOT EXISTS pending_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "recipient TEXT NOT NULL REFERENCES accounts(name), sender TEXT NOT NULL REFERENCES accounts(name),"
+        "group_id INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL,"
+        "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));"
+        "CREATE INDEX IF NOT EXISTS pending_messages_recipient ON pending_messages(recipient,id);";
     if (sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK
-        || sqlite3_exec(db.get(), social, nullptr, nullptr, nullptr) != SQLITE_OK)
+        || sqlite3_exec(db.get(), social, nullptr, nullptr, nullptr) != SQLITE_OK
+        || sqlite3_exec(db.get(), messages, nullptr, nullptr, nullptr) != SQLITE_OK)
         throw std::runtime_error("account schema initialization failed");
 }
 
@@ -261,4 +268,44 @@ std::vector<std::string> list_group_members(const std::string& path, std::int64_
     while (sqlite3_step(stmt.get()) == SQLITE_ROW)
         result.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
     return result;
+}
+
+void store_pending_message(const std::string& path, const std::string& recipient,
+                           const std::string& sender, std::int64_t group_id,
+                           const std::string& text) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto stmt = prepare(db.get(), "INSERT INTO pending_messages(recipient,sender,group_id,text) "
+                                 "VALUES(?,?,?,?)");
+    sqlite3_bind_text(stmt.get(), 1, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, sender.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt.get(), 3, group_id);
+    sqlite3_bind_text(stmt.get(), 4, text.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("pending message write failed");
+}
+
+std::vector<PendingMessage> load_pending_messages(const std::string& path,
+                                                  const std::string& recipient,
+                                                  unsigned limit) {
+    auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto stmt = prepare(db.get(), "SELECT id,group_id,sender,text FROM pending_messages "
+                                 "WHERE recipient=? ORDER BY id LIMIT ?");
+    sqlite3_bind_text(stmt.get(), 1, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 2, static_cast<int>(std::min(limit, 1000u)));
+    std::vector<PendingMessage> result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        result.push_back({sqlite3_column_int64(stmt.get(), 0), sqlite3_column_int64(stmt.get(), 1),
+                            reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 2)),
+                            reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 3))});
+    }
+    return result;
+}
+
+bool remove_pending_message(const std::string& path, std::int64_t id,
+                            const std::string& recipient) {
+    auto db = connect(path, SQLITE_OPEN_READWRITE);
+    auto stmt = prepare(db.get(), "DELETE FROM pending_messages WHERE id=? AND recipient=?");
+    sqlite3_bind_int64(stmt.get(), 1, id);
+    sqlite3_bind_text(stmt.get(), 2, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("pending message delete failed");
+    return sqlite3_changes(db.get()) == 1;
 }

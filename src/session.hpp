@@ -15,6 +15,7 @@ public:
     void auth_result(AccountAction action, const std::string& user, const std::string& result);
     const std::string& peer() const { return peer_; }
 private:
+    friend class Server;
     using Json = nlohmann::json;
     void deadline(std::chrono::seconds duration);
     void read();

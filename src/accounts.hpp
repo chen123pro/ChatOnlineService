@@ -27,3 +27,18 @@ SocialResult remove_group_member(const std::string& path, std::int64_t group_id,
                                  const std::string& owner, const std::string& member);
 std::vector<std::string> list_groups(const std::string& path, const std::string& user);
 std::vector<std::string> list_group_members(const std::string& path, std::int64_t group_id);
+
+struct PendingMessage {
+    std::int64_t id;
+    std::int64_t group_id;
+    std::string sender;
+    std::string text;
+};
+void store_pending_message(const std::string& path, const std::string& recipient,
+                           const std::string& sender, std::int64_t group_id,
+                           const std::string& text);
+std::vector<PendingMessage> load_pending_messages(const std::string& path,
+                                                  const std::string& recipient,
+                                                  unsigned limit);
+bool remove_pending_message(const std::string& path, std::int64_t id,
+                            const std::string& recipient);

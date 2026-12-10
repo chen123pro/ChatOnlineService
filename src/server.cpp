@@ -62,18 +62,33 @@ void Server::stop() {
 
 void Server::remove(std::uint64_t id, const std::string& user) {
     auto pos = online_.find(user);
-    if (pos != online_.end() && pos->second == id) online_.erase(pos);
+    if (pos != online_.end()) {
+        pos->second.erase(id);
+        if (pos->second.empty()) online_.erase(pos);
+    }
     clients_.erase(id);
 }
 
 bool Server::mark_online(const std::string& user, std::uint64_t id) {
-    return online_.emplace(user, id).second;
+    online_[user].insert(id);
+    return true;
 }
 
 std::shared_ptr<Session> Server::lookup(const std::string& user) {
     auto it = online_.find(user);
-    if (it == online_.end()) return nullptr;
-    return clients_.at(it->second);
+    if (it == online_.end() || it->second.empty()) return nullptr;
+    return clients_.at(*it->second.begin());
+}
+
+std::vector<std::shared_ptr<Session>> Server::lookup_all(const std::string& user) {
+    std::vector<std::shared_ptr<Session>> result;
+    auto it = online_.find(user);
+    if (it == online_.end()) return result;
+    for (auto id : it->second) {
+        auto client = clients_.find(id);
+        if (client != clients_.end()) result.push_back(client->second);
+    }
+    return result;
 }
 
 void Server::auth(std::shared_ptr<Session> session, AccountAction action, std::string user,
@@ -162,4 +177,20 @@ std::vector<std::string> Server::groups(const std::string& user) {
 
 std::vector<std::string> Server::group_members(std::int64_t id) {
     return ::list_group_members(config_.accounts_db, id);
+}
+
+void Server::store_message(const std::string& recipient, const std::string& sender,
+                           std::int64_t group_id, const std::string& text) {
+    ::store_pending_message(config_.accounts_db, recipient, sender, group_id, text);
+}
+
+void Server::deliver_pending(std::shared_ptr<Session> session, const std::string& user) {
+    for (const auto& message : ::load_pending_messages(config_.accounts_db, user, 100)) {
+        nlohmann::json event = message.group_id == 0
+            ? nlohmann::json{{"event", "message"}, {"from", message.sender}, {"text", message.text}}
+            : nlohmann::json{{"event", "group_message"}, {"group_id", message.group_id},
+                             {"from", message.sender}, {"text", message.text}};
+        if (!session->enqueue(event)) break;
+        ::remove_pending_message(config_.accounts_db, message.id, user);
+    }
 }

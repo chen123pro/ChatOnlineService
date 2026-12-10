@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class Session;
@@ -18,6 +19,7 @@ public:
     void remove(std::uint64_t id, const std::string& user);
     bool mark_online(const std::string& user, std::uint64_t id);
     std::shared_ptr<Session> lookup(const std::string& user);
+    std::vector<std::shared_ptr<Session>> lookup_all(const std::string& user);
     void auth(std::shared_ptr<Session> session, AccountAction action, std::string user,
               std::string password, std::string replacement = {});
     SocialResult add_friend(const std::string& user, const std::string& other);
@@ -28,6 +30,9 @@ public:
     SocialResult remove_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     std::vector<std::string> groups(const std::string& user);
     std::vector<std::string> group_members(std::int64_t id);
+    void store_message(const std::string& recipient, const std::string& sender,
+                       std::int64_t group_id, const std::string& text);
+    void deliver_pending(std::shared_ptr<Session> session, const std::string& user);
 private:
     struct AuthWork {
         unsigned jobs = 0;
@@ -41,7 +46,7 @@ private:
     asio::ip::tcp::acceptor acceptor_;
     asio::steady_timer retry_;
     std::unordered_map<std::uint64_t, std::shared_ptr<Session>> clients_;
-    std::unordered_map<std::string, std::uint64_t> online_;
+    std::unordered_map<std::string, std::unordered_set<std::uint64_t>> online_;
     std::unordered_map<std::string, unsigned> attempts_;
     std::unordered_map<std::string, AuthWork> account_work_;
     std::chrono::steady_clock::time_point window_end_{};

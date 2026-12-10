@@ -182,17 +182,27 @@ void Session::request(const json& doc) {
                 return;
             }
             unsigned delivered = 0;
+            unsigned stored = 0;
             for (const auto& member : members) {
                 if (member == user_) continue;
-                auto recipient = server_.lookup(member);
-                if (recipient && recipient->enqueue({{"event", "group_message"},
-                                                     {"group_id", id}, {"from", user_}, {"text", text}}))
-                    ++delivered;
+                auto recipients = server_.lookup_all(member);
+                bool sent = false;
+                for (const auto& recipient : recipients) {
+                    if (recipient->enqueue({{"event", "group_message"},
+                                            {"group_id", id}, {"from", user_}, {"text", text}})) {
+                        ++delivered;
+                        sent = true;
+                    }
+                }
+                if (!sent) {
+                    server_.store_message(member, user_, id, text);
+                    ++stored;
+                }
             }
             record(Level::debug, "group_message_queued", {{"conn", id_},
                                                             {"group_id", id},
-                                                            {"delivered", delivered}});
-            reply(delivered == 0 ? "offline" : "queued");
+                                                            {"delivered", delivered}, {"stored", stored}});
+            reply(delivered + stored == 0 ? "offline" : "queued");
             return;
         }
     } catch (const std::exception& e) {
@@ -214,17 +224,33 @@ void Session::request(const json& doc) {
     auto to = field(doc, "to");
     auto text = field(doc, "text");
     if (!valid_user(to) || text.empty() || text.size() > 4096) { reply("invalid_request"); return; }
-    auto recipient = server_.lookup(to);
-    if (!recipient) {
-        record(Level::debug, "route_offline", {{"conn",id_}});
-        reply("offline");
+    auto recipients = server_.lookup_all(to);
+    if (recipients.empty()) {
+        try {
+            server_.store_message(to, user_, 0, text);
+            record(Level::debug, "message_stored", {{"conn", id_}});
+            reply("queued");
+        } catch (const std::exception& e) {
+            record(Level::error, "message_store_error", {{"conn", id_}, {"reason", e.what()}});
+            reply("unavailable");
+        }
         return;
     }
-    if (!recipient->enqueue({{"event","message"},{"from",user_},{"text",text}})) {
-        reply("recipient_unavailable");
+    unsigned delivered = 0;
+    for (const auto& recipient : recipients) {
+        if (recipient->enqueue({{"event","message"},{"from",user_},{"text",text}})) ++delivered;
+    }
+    if (delivered == 0) {
+        try {
+            server_.store_message(to, user_, 0, text);
+            reply("queued");
+        } catch (const std::exception& e) {
+            record(Level::error, "message_store_error", {{"conn", id_}, {"reason", e.what()}});
+            reply("unavailable");
+        }
         return;
     }
-    record(Level::debug, "message_queued", {{"conn",id_},{"recipient_conn",recipient->id_}});
+    record(Level::debug, "message_queued", {{"conn", id_}, {"recipient_connections", delivered}});
     reply("queued");
 }
 
@@ -248,6 +274,11 @@ void Session::auth_result(AccountAction action, const std::string& user, const s
            {{"conn",id_},{"result",status}});
     if (!token_.empty()) {
         enqueue({{"status","ok"},{"token",token_}});
+        try {
+            server_.deliver_pending(shared_from_this(), user_);
+        } catch (const std::exception& e) {
+            record(Level::error, "pending_delivery_error", {{"conn", id_}, {"reason", e.what()}});
+        }
         read();
     } else reply(status);
 }

@@ -56,6 +56,19 @@ TEST_F(AccountsTest, FriendshipsAndGroupsSurviveReinitialization) {
     EXPECT_EQ(list_groups(path, "alice"), std::vector<std::string>({"1:friends"}));
 }
 
+TEST_F(AccountsTest, PendingMessagesAreStoredAndRemovedAfterDelivery) {
+    ASSERT_EQ(authenticate(path, true, "alice", "alice password"), AuthResult::ok);
+    ASSERT_EQ(authenticate(path, true, "bob", "bob password"), AuthResult::ok);
+    store_pending_message(path, "bob", "alice", 0, "hello while offline");
+    auto pending = load_pending_messages(path, "bob", 100);
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.front().group_id, 0);
+    EXPECT_EQ(pending.front().sender, "alice");
+    EXPECT_EQ(pending.front().text, "hello while offline");
+    EXPECT_TRUE(remove_pending_message(path, pending.front().id, "bob"));
+    EXPECT_TRUE(load_pending_messages(path, "bob", 100).empty());
+}
+
 TEST(Token, UsesDistinct256BitValues) {
     std::set<std::string> tokens;
     for (int i = 0; i < 16; ++i) {
