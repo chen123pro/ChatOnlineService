@@ -72,16 +72,19 @@ public final class ChatActivity extends Activity {
     private static final class Message {
         final String text;
         final boolean outgoing;
+        boolean read;
         final Date time = new Date();
 
         Message(String text, boolean outgoing) {
             this.text = text;
             this.outgoing = outgoing;
+            this.read = !outgoing;
         }
 
         Message(String text, boolean outgoing, long seconds) {
             this.text = text;
             this.outgoing = outgoing;
+            this.read = !outgoing;
             this.time.setTime(seconds * 1000L);
         }
     }
@@ -134,6 +137,10 @@ public final class ChatActivity extends Activity {
     private int pendingFriendRequests;
     private Handler heartbeatHandler;
     private final Runnable heartbeat = this::sendHeartbeat;
+    private final Runnable clearTyping = () -> {
+        if (chatNotice != null) feedback(chatNotice, "", false);
+    };
+    private long lastTypingSent;
     private int generation;
     private String address, endpointPort, account = "", token = "", pendingText = "";
     private String entryMessage = "";
@@ -1000,11 +1007,14 @@ public final class ChatActivity extends Activity {
                         JSONObject item = history.optJSONObject(i);
                         if (item == null) continue;
                         String from = item.optString("from");
-                        selected.messages.addLast(new Message(item.optString("text"),
-                                account.equals(from), item.optLong("time")));
+                        Message message = new Message(item.optString("text"),
+                                account.equals(from), item.optLong("time"));
+                        message.read = true;
+                        selected.messages.addLast(message);
                     }
                     selected.historyLoaded = true;
                     refreshMessages(true);
+                    sendReadReceipt(selected.user);
                 } else if (request == Request.HISTORY_GROUP && selectedGroup != null) {
                     selectedGroup.messages.clear();
                     for (int i = 0; i < history.length(); ++i) {
@@ -1369,6 +1379,13 @@ public final class ChatActivity extends Activity {
         composer.setMaxLines(4);
         composer.setText(selected.draft);
         composer.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        composer.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+                sendTyping(text.length() > 0);
+            }
+            public void afterTextChanged(Editable text) { }
+        });
         actions.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
         send = ui.button("发送", true, v -> sendMessage());
         LinearLayout.LayoutParams sendSize = new LinearLayout.LayoutParams(-2, -2);
@@ -1413,7 +1430,8 @@ public final class ChatActivity extends Activity {
             content.setMaxWidth(ui.dp(Math.max(120, Math.min(400, available - 110))));
             content.setTextIsSelectable(true);
             ui.add(bubble, content, 0);
-            String meta = message.outgoing ? "已排队 · " + time(message) : time(message);
+            String meta = message.outgoing ? (message.read ? "已读 · " : "已发送 · ") + time(message)
+                    : time(message);
             TextView timestamp = ui.text(meta, 11, MUTED, false);
             timestamp.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             ui.add(bubble, timestamp, 2);
@@ -1561,6 +1579,25 @@ public final class ChatActivity extends Activity {
         renderComposer();
     }
 
+    private void sendTyping(boolean active) {
+        if (connection == null || token.isEmpty() || selected == null || pending != null) return;
+        long now = System.currentTimeMillis();
+        if (active && now - lastTypingSent < 900L) return;
+        try {
+            JSONObject typing = json("op", "typing", "token", token, "to", selected.user);
+            typing.put("active", active);
+            connection.send(typing);
+            lastTypingSent = now;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException ignored) { }
+    }
+
+    private void sendReadReceipt(String user) {
+        if (connection == null || token.isEmpty() || pending != null || !USERNAME.matcher(user).matches()) return;
+        try {
+            connection.send(json("op", "message_read", "token", token, "to", user));
+        } catch (IllegalArgumentException | IllegalStateException ignored) { }
+    }
+
     private GroupConversation groupThread(long id) {
         GroupConversation existing = groupConversations.get(id);
         if (existing != null) return existing;
@@ -1580,6 +1617,23 @@ public final class ChatActivity extends Activity {
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
+            if (!token.isEmpty() && "typing".equals(frame.optString("event"))
+                    && screen == Screen.CHAT && selected != null && selected.user.equals(from)) {
+                boolean active = frame.optBoolean("active", true);
+                heartbeatHandler.removeCallbacks(clearTyping);
+                feedback(chatNotice, active ? "对方正在输入…" : "", false);
+                if (active) heartbeatHandler.postDelayed(clearTyping, 2500L);
+                return;
+            }
+            if (!token.isEmpty() && "message_read".equals(frame.optString("event"))) {
+                Conversation thread = conversations.get(from);
+                if (thread != null) {
+                    for (Message message : thread.messages) if (message.outgoing) message.read = true;
+                    if (screen == Screen.CHAT && selected == thread) refreshMessages(false);
+                    else if (screen == Screen.INBOX) refreshInbox();
+                }
+                return;
+            }
             if (!token.isEmpty() && "friend_request".equals(frame.optString("event"))) {
                 Toast.makeText(this, from + " 发来了好友请求", Toast.LENGTH_LONG).show();
                 return;
@@ -1600,6 +1654,7 @@ public final class ChatActivity extends Activity {
                 Conversation thread = thread(from);
                 if (selected != thread) thread.unread = Math.min(100, thread.unread + 1);
                 addMessage(thread, frame.optString("text"), false);
+                if (screen == Screen.CHAT && selected == thread) sendReadReceipt(from);
             }
             return;
         }

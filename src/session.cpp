@@ -125,6 +125,8 @@ void Session::request(const json& doc) {
         && op != "friend_request" && op != "friend_requests"
         && op != "friend_accept" && op != "friend_reject"
         && op != "friend_status"
+        && op != "typing"
+        && op != "message_read"
         && op != "group_create" && op != "group_add" && op != "group_remove"
         && op != "group_send"
         && op != "groups" && op != "history") { reply("invalid_request"); return; }
@@ -136,6 +138,23 @@ void Session::request(const json& doc) {
         return;
     }
     if (op == "ping") { reply("ok"); return; }
+    if (op == "typing") {
+        auto to = field(doc, "to");
+        if (!valid_user(to) || to == user_) { reply("invalid_request"); return; }
+        const bool active = doc.value("active", true);
+        for (const auto& recipient : server_.lookup_all(to))
+            recipient->enqueue(Json{{"event", "typing"}, {"from", user_}, {"active", active}});
+        reply("ok");
+        return;
+    }
+    if (op == "message_read") {
+        auto to = field(doc, "to");
+        if (!valid_user(to) || to == user_) { reply("invalid_request"); return; }
+        for (const auto& recipient : server_.lookup_all(to))
+            recipient->enqueue(Json{{"event", "message_read"}, {"from", user_}});
+        reply("ok");
+        return;
+    }
     try {
         if (op == "friend_add" || op == "friend_remove") {
             auto other = field(doc, "user");

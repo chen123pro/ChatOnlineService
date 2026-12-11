@@ -9,6 +9,8 @@
 | `change_password` | `token`、`current_password`、`new_password` | `{"status":"ok"}` |
 | `send` | `token`、`to`、`text` | `{"status":"queued"}` |
 | `ping` | `token` | `{"status":"ok"}` |
+| `typing` | `token`、`to`、`active` | `{"status":"ok"}` |
+| `message_read` | `token`、`to` | `{"status":"ok"}` |
 | `friend_request` | `token`、`user` | `{"status":"ok"}` |
 | `friend_requests` | `token` | `{"status":"ok","requests":["alice"]}` |
 | `friend_accept` / `friend_reject` | `token`、`user` | `{"status":"ok"}` |
@@ -22,6 +24,10 @@
 | `history` | `token`、`peer` 或 `group_id` | `{"status":"ok","messages":[{"from":"alice","text":"你好","time":1710000000}]}` |
 
 在线目标用户收到好友申请时，服务端会异步推送 `{"event":"friend_request","from":"alice"}`；离线期间的申请保存在账号数据库中，目标用户可通过 `friend_requests` 查询。
+
+私聊输入框发生变化时，客户端可以发送 `typing`，服务端向目标用户异步推送 `{"event":"typing","from":"alice","active":true}`；输入状态不写入历史消息。
+
+用户打开私聊后，客户端可以发送 `message_read` 通知对方消息已读；服务端推送 `{"event":"message_read","from":"alice"}`，用于更新发送方的已读状态。
 
 例如登录请求为 `{"op":"login","user":"alice","password":"<password>"}`。用户名区分大小写，限 1–32 个 ASCII 字母、数字或下划线；密码限 12–128 个 UTF-8 字节，正文限 1–4096 个 UTF-8 字节。token 是服务端随机生成的 256 位值，仅当前连接有效。一个账号可以同时登录多个连接，每个连接拥有独立 token。
 
