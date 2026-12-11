@@ -970,6 +970,10 @@ public final class ChatActivity extends Activity {
                 JSONObject item = values.optJSONObject(i);
                 if (item != null) onlineFriends.put(item.optString("user"), item.optBoolean("online"));
             }
+            if (contactsLoaded && screen == Screen.CONTACTS) {
+                show(Screen.CONTACTS);
+                return;
+            }
             requestSocial(Request.GROUPS, json("op", "groups", "token", token));
             return;
         }
@@ -1043,6 +1047,12 @@ public final class ChatActivity extends Activity {
             return;
         }
         String message = "ok".equals(status) ? "操作成功" : statusText(status);
+        if ((request == Request.FRIEND_ACCEPT || request == Request.FRIEND_REJECT)
+                && "ok".equals(status)) {
+            contactsLoaded = false;
+            onlineFriends.clear();
+            if (screen == Screen.CONTACTS) show(Screen.CONTACTS);
+        }
         if (request == Request.GROUP_CREATE && "ok".equals(status))
             message = "群组已创建，编号：" + frame.optLong("group_id");
         if (request == Request.GROUP_SEND && "queued".equals(status)) {
@@ -1630,6 +1640,8 @@ public final class ChatActivity extends Activity {
                 if (passwordChange != null) passwordChange.complete(status);
                 break;
             case PING:
+                if (screen == Screen.CONTACTS && contactsLoaded && pending == null)
+                    requestSocial(Request.FRIEND_STATUS, json("op", "friend_status", "token", token));
                 break;
             case FRIEND_ADD:
             case FRIEND_REQUEST:
