@@ -124,6 +124,7 @@ void Session::request(const json& doc) {
         && op != "friend_add" && op != "friend_remove" && op != "friends"
         && op != "friend_request" && op != "friend_requests"
         && op != "friend_accept" && op != "friend_reject"
+        && op != "friend_status"
         && op != "group_create" && op != "group_add" && op != "group_remove"
         && op != "group_send"
         && op != "groups" && op != "history") { reply("invalid_request"); return; }
@@ -164,6 +165,14 @@ void Session::request(const json& doc) {
         }
         if (op == "friends") {
             reply(Json{{"status", "ok"}, {"friends", server_.friends(user_)}});
+            return;
+        }
+        if (op == "friend_status") {
+            Json statuses = Json::array();
+            for (const auto& friend_name : server_.friends(user_))
+                statuses.push_back(Json{{"user", friend_name},
+                                        {"online", server_.lookup(friend_name) != nullptr}});
+            reply(Json{{"status", "ok"}, {"friends", statuses}});
             return;
         }
         if (op == "group_create") {

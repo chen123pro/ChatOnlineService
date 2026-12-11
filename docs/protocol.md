@@ -14,6 +14,7 @@
 | `friend_accept` / `friend_reject` | `token`、`user` | `{"status":"ok"}` |
 | `friend_add` / `friend_remove` | `token`、`user` | `{"status":"ok"}`（兼容旧客户端） |
 | `friends` | `token` | `{"status":"ok","friends":["…"]}` |
+| `friend_status` | `token` | `{"status":"ok","friends":[{"user":"alice","online":true}]}` |
 | `group_create` | `token`、`name` | `{"status":"ok","group_id":1}` |
 | `group_add` / `group_remove` | `token`、`group_id`、`user` | `{"status":"ok"}` |
 | `groups` | `token` | `{"status":"ok","groups":["1:群组名"]}` |

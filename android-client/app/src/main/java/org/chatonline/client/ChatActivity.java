@@ -67,7 +67,7 @@ public final class ChatActivity extends Activity {
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
         FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND,
-        HISTORY_CHAT, HISTORY_GROUP }
+        HISTORY_CHAT, HISTORY_GROUP, FRIEND_STATUS }
 
     private static final class Message {
         final String text;
@@ -111,6 +111,7 @@ public final class ChatActivity extends Activity {
 
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
     private final Map<Long, GroupConversation> groupConversations = new LinkedHashMap<>();
+    private final Map<String, Boolean> onlineFriends = new LinkedHashMap<>();
     private ChatUi ui;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
@@ -119,7 +120,7 @@ public final class ChatActivity extends Activity {
     private EditText username, password, composer, conversationSearch;
     private CheckBox rememberPassword;
     private Button primary, secondary, send;
-    private TextView notice, chatNotice, inboxSummary;
+    private TextView notice, chatNotice, inboxSummary, friendRequestSummary;
     private Screen screen;
     private OnBackInvokedCallback backCallback;
     private AlertDialog activeDialog;
@@ -129,6 +130,8 @@ public final class ChatActivity extends Activity {
     private ChatConnection connection;
     private Request pending;
     private Request pendingGroupAction;
+    private boolean contactsLoaded;
+    private int pendingFriendRequests;
     private Handler heartbeatHandler;
     private final Runnable heartbeat = this::sendHeartbeat;
     private int generation;
@@ -170,7 +173,7 @@ public final class ChatActivity extends Activity {
         username = password = composer = null;
         rememberPassword = null;
         primary = secondary = send = null;
-        notice = chatNotice = null;
+        notice = chatNotice = friendRequestSummary = null;
         inbox = messages = null;
         messageScroll = null;
         switch (screen) {
@@ -469,6 +472,12 @@ public final class ChatActivity extends Activity {
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addBottomNav(Screen.CONTACTS);
+        friendRequestSummary = ui.text("正在同步新的朋友请求…", 13, MUTED, false);
+        ui.add(content, friendRequestSummary, 16);
+        if (!contactsLoaded && pending == null)
+            requestSocial(Request.FRIENDS, json("op", "friends", "token", token));
+        else if (contactsLoaded && pending == null)
+            requestSocial(Request.FRIEND_REQUESTS, json("op", "friend_requests", "token", token));
     }
 
     private View contactRow(Conversation thread) {
@@ -481,6 +490,8 @@ public final class ChatActivity extends Activity {
         ui.pad(info, 12, 0, 0, 0);
         ui.add(info, ui.text(thread.user, 16, INK, true), 0);
         ui.add(info, ui.text("点击发起聊天", 13, MUTED, false), 4);
+        boolean online = Boolean.TRUE.equals(onlineFriends.get(thread.user));
+        ui.add(info, ui.text(online ? "在线" : "离线", 12, online ? ACCENT : MUTED, false), 3);
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         row.setOnClickListener(v -> openChat(thread));
         return row;
@@ -495,6 +506,8 @@ public final class ChatActivity extends Activity {
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout content = ui.column();
         ui.pad(content, 20, 14, 20, 18);
+        friendRequestSummary = ui.text("正在同步好友申请…", 13, MUTED, false);
+        ui.add(content, friendRequestSummary, 0);
         addFeatureCard(content, "新的朋友", "处理好友申请", v -> requestSocial(Request.FRIEND_REQUESTS,
                 json("op", "friend_requests", "token", token)));
         addFeatureCard(content, "群聊管理", "创建群聊或管理群成员", v -> showGroupsMenu());
@@ -503,6 +516,7 @@ public final class ChatActivity extends Activity {
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addBottomNav(Screen.DISCOVER);
+        requestSocial(Request.FRIEND_REQUESTS, json("op", "friend_requests", "token", token));
     }
 
     private void addFeatureCard(LinearLayout parent, String title, String subtitle, View.OnClickListener action) {
@@ -938,10 +952,38 @@ public final class ChatActivity extends Activity {
         String status = frame.optString("status");
         if (request == Request.FRIENDS) {
             JSONArray values = frame.optJSONArray("friends");
+            if (screen == Screen.CONTACTS) {
+                for (int i = 0; values != null && i < values.length(); ++i) {
+                    String name = values.optString(i);
+                    if (USERNAME.matcher(name).matches()) thread(name);
+                }
+                requestSocial(Request.FRIEND_STATUS, json("op", "friend_status", "token", token));
+                return;
+            }
             showFriendsList(values);
             return;
         }
+        if (request == Request.FRIEND_STATUS) {
+            JSONArray values = frame.optJSONArray("friends");
+            onlineFriends.clear();
+            for (int i = 0; values != null && i < values.length(); ++i) {
+                JSONObject item = values.optJSONObject(i);
+                if (item != null) onlineFriends.put(item.optString("user"), item.optBoolean("online"));
+            }
+            requestSocial(Request.GROUPS, json("op", "groups", "token", token));
+            return;
+        }
         if (request == Request.FRIEND_REQUESTS) {
+            if (screen == Screen.CONTACTS || screen == Screen.DISCOVER) {
+                JSONArray requests = frame.optJSONArray("requests");
+                pendingFriendRequests = requests == null ? 0 : requests.length();
+                if (friendRequestSummary != null) {
+                    friendRequestSummary.setText(pendingFriendRequests == 0
+                            ? "暂无待处理的好友申请" : pendingFriendRequests + " 条好友申请待处理");
+                    friendRequestSummary.setTextColor(pendingFriendRequests == 0 ? MUTED : ACCENT);
+                }
+                return;
+            }
             showFriendRequests(frame.optJSONArray("requests"));
             return;
         }
@@ -980,6 +1022,19 @@ public final class ChatActivity extends Activity {
         }
         if (request == Request.GROUPS) {
             JSONArray groups = frame.optJSONArray("groups");
+            if (screen == Screen.CONTACTS) {
+                for (int i = 0; groups != null && i < groups.length(); ++i) {
+                    String value = groups.optString(i);
+                    int separator = value.indexOf(':');
+                    if (separator <= 0) continue;
+                    try {
+                        groupThread(Long.parseLong(value.substring(0, separator)), value.substring(separator + 1));
+                    } catch (NumberFormatException ignored) { }
+                }
+                contactsLoaded = true;
+                show(Screen.CONTACTS);
+                return;
+            }
             if (pendingGroupAction != null) {
                 Request action = pendingGroupAction;
                 pendingGroupAction = null;
@@ -1504,6 +1559,14 @@ public final class ChatActivity extends Activity {
         return created;
     }
 
+    private GroupConversation groupThread(long id, String name) {
+        GroupConversation existing = groupConversations.get(id);
+        if (existing != null) return existing;
+        GroupConversation created = new GroupConversation(id, name);
+        groupConversations.put(id, created);
+        return created;
+    }
+
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
@@ -1575,6 +1638,7 @@ public final class ChatActivity extends Activity {
             case FRIEND_REJECT:
             case FRIEND_REMOVE:
             case FRIENDS:
+            case FRIEND_STATUS:
             case GROUP_CREATE:
             case GROUP_ADD:
             case GROUP_REMOVE:
@@ -1639,6 +1703,8 @@ public final class ChatActivity extends Activity {
         selectedGroup = null;
         conversations.clear();
         groupConversations.clear();
+        onlineFriends.clear();
+        contactsLoaded = false;
         entryMessage = changeUnconfirmed ? reason + "，无法确认密码是否已修改" : reason;
         entryError = !"已断开".equals(reason);
         show(Screen.CONNECT);
