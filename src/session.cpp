@@ -233,8 +233,8 @@ void Session::request(const json& doc) {
             }
             Json messages = Json::array();
             for (const auto& message : server_.chat_history(user_, peer, group_id))
-                messages.push_back(Json{{"from", message.sender}, {"text", message.text},
-                                        {"time", message.created_at}});
+                messages.push_back(Json{{"id", message.id}, {"from", message.sender},
+                                        {"text", message.text}, {"time", message.created_at}});
             reply(Json{{"status", "ok"}, {"messages", messages}});
             return;
         }
@@ -250,7 +250,7 @@ void Session::request(const json& doc) {
                 reply("not_found");
                 return;
             }
-            server_.store_chat_message(user_, "", id, text);
+            auto message_id = server_.store_chat_message(user_, "", id, text);
             unsigned delivered = 0;
             unsigned stored = 0;
             for (const auto& member : members) {
@@ -258,7 +258,7 @@ void Session::request(const json& doc) {
                 auto recipients = server_.lookup_all(member);
                 bool sent = false;
                 for (const auto& recipient : recipients) {
-                    if (recipient->enqueue({{"event", "group_message"},
+                    if (recipient->enqueue({{"event", "group_message"}, {"id", message_id},
                                             {"group_id", id}, {"from", user_}, {"text", text}})) {
                         ++delivered;
                         sent = true;
@@ -272,7 +272,8 @@ void Session::request(const json& doc) {
             record(Level::debug, "group_message_queued", {{"conn", id_},
                                                             {"group_id", id},
                                                             {"delivered", delivered}, {"stored", stored}});
-            reply(delivered + stored == 0 ? "offline" : "queued");
+            reply(Json{{"status", delivered + stored == 0 ? "offline" : "queued"},
+                       {"message_id", message_id}});
             return;
         }
     } catch (const std::exception& e) {
@@ -294,8 +295,12 @@ void Session::request(const json& doc) {
     auto to = field(doc, "to");
     auto text = field(doc, "text");
     if (!valid_user(to) || text.empty() || text.size() > 4096) { reply("invalid_request"); return; }
+    std::int64_t message_id = 0;
+    auto reply_queued = [&] {
+        reply(Json{{"status", "queued"}, {"message_id", message_id}});
+    };
     try {
-        server_.store_chat_message(user_, to, 0, text);
+        message_id = server_.store_chat_message(user_, to, 0, text);
     } catch (const std::exception& e) {
         record(Level::error, "chat_history_error", {{"conn", id_}, {"reason", e.what()}});
         reply("unavailable");
@@ -306,7 +311,7 @@ void Session::request(const json& doc) {
         try {
             server_.store_message(to, user_, 0, text);
             record(Level::debug, "message_stored", {{"conn", id_}});
-            reply("queued");
+            reply_queued();
         } catch (const std::exception& e) {
             record(Level::error, "message_store_error", {{"conn", id_}, {"reason", e.what()}});
             reply("unavailable");
@@ -315,12 +320,13 @@ void Session::request(const json& doc) {
     }
     unsigned delivered = 0;
     for (const auto& recipient : recipients) {
-        if (recipient->enqueue({{"event","message"},{"from",user_},{"text",text}})) ++delivered;
+        if (recipient->enqueue({{"event", "message"}, {"id", message_id},
+                                {"from", user_}, {"text", text}})) ++delivered;
     }
     if (delivered == 0) {
         try {
             server_.store_message(to, user_, 0, text);
-            reply("queued");
+            reply_queued();
         } catch (const std::exception& e) {
             record(Level::error, "message_store_error", {{"conn", id_}, {"reason", e.what()}});
             reply("unavailable");
@@ -328,7 +334,7 @@ void Session::request(const json& doc) {
         return;
     }
     record(Level::debug, "message_queued", {{"conn", id_}, {"recipient_connections", delivered}});
-    reply("queued");
+    reply_queued();
 }
 
 void Session::auth_result(AccountAction action, const std::string& user, const std::string& result) {

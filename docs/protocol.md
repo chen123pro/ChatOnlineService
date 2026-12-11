@@ -20,8 +20,8 @@
 | `group_create` | `token`、`name` | `{"status":"ok","group_id":1}` |
 | `group_add` / `group_remove` | `token`、`group_id`、`user` | `{"status":"ok"}` |
 | `groups` | `token` | `{"status":"ok","groups":["1:群组名"]}` |
-| `group_send` | `token`、`group_id`、`text` | `{"status":"queued"}` |
-| `history` | `token`、`peer` 或 `group_id` | `{"status":"ok","messages":[{"from":"alice","text":"你好","time":1710000000}]}` |
+| `group_send` | `token`、`group_id`、`text` | `{"status":"queued","message_id":42}`（无成员在线时为 `offline`） |
+| `history` | `token`、`peer` 或 `group_id` | `{"status":"ok","messages":[{"id":42,"from":"alice","text":"你好","time":1710000000}]}` |
 
 在线目标用户收到好友申请时，服务端会异步推送 `{"event":"friend_request","from":"alice"}`；离线期间的申请保存在账号数据库中，目标用户可通过 `friend_requests` 查询。
 
@@ -35,7 +35,7 @@
 
 好友关系是双向持久关系。新客户端先用 `friend_request` 发起申请，目标用户通过 `friend_requests` 查看，并用 `friend_accept` 或 `friend_reject` 处理；目标账号必须存在，重复申请返回 `already_exists`。`friend_add` 保留用于兼容旧客户端。群组创建者是群主，只有群主可以添加或移除成员；创建群组时群主自动加入。好友、好友申请和群组关系保存在账号数据库中，服务重启后仍然有效。
 
-收件人在同一连接上异步收到 `{"event":"message","from":"alice","text":"你好"}`，群成员收到 `{"event":"group_message","group_id":1,"from":"alice","text":"大家好"}`。带 `event` 的帧不是请求响应；服务端按连接内请求顺序返回带 `status` 的响应。发送方的 `queued` 表示消息已进入在线收件人的发送队列，或已写入离线消息表；不代表客户端已读或已确认。群组中没有其他在线成员且成员均已写入离线消息表时同样返回 `queued`。登录成功后，服务端会先推送最多 100 条待取消息，成功进入连接发送队列后删除对应记录。
+收件人在同一连接上异步收到 `{"event":"message","id":42,"from":"alice","text":"你好"}`，群成员收到 `{"event":"group_message","id":43,"group_id":1,"from":"alice","text":"大家好"}`。`send` 和 `group_send` 成功时返回 `{"status":"queued","message_id":42}`；`message_id` 是服务端持久化消息 ID，可用于后续重试、撤回和已读扩展。带 `event` 的帧不是请求响应；服务端按连接内请求顺序返回带 `status` 的响应。发送方的 `queued` 表示消息已进入在线收件人的发送队列，或已写入离线消息表；不代表客户端已读或已确认。群组中没有其他在线成员且成员均已写入离线消息表时同样返回 `queued`。登录成功后，服务端会先推送最多 100 条待取消息，成功进入连接发送队列后删除对应记录。
 
 | 状态 | 含义 |
 | --- | --- |

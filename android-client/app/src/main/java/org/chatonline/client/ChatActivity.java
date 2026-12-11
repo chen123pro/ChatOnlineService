@@ -70,6 +70,7 @@ public final class ChatActivity extends Activity {
         HISTORY_CHAT, HISTORY_GROUP, FRIEND_STATUS }
 
     private static final class Message {
+        long id;
         final String text;
         final boolean outgoing;
         boolean read;
@@ -86,6 +87,11 @@ public final class ChatActivity extends Activity {
             this.outgoing = outgoing;
             this.read = !outgoing;
             this.time.setTime(seconds * 1000L);
+        }
+
+        Message(String text, boolean outgoing, long seconds, long id) {
+            this(text, outgoing, seconds);
+            this.id = id;
         }
     }
 
@@ -1008,7 +1014,7 @@ public final class ChatActivity extends Activity {
                         if (item == null) continue;
                         String from = item.optString("from");
                         Message message = new Message(item.optString("text"),
-                                account.equals(from), item.optLong("time"));
+                                account.equals(from), item.optLong("time"), item.optLong("id"));
                         message.read = true;
                         selected.messages.addLast(message);
                     }
@@ -1024,7 +1030,7 @@ public final class ChatActivity extends Activity {
                         String text = account.equals(from) ? item.optString("text")
                                 : from + "：" + item.optString("text");
                         selectedGroup.messages.addLast(new Message(text, account.equals(from),
-                                item.optLong("time")));
+                                item.optLong("time"), item.optLong("id")));
                     }
                     selectedGroup.historyLoaded = true;
                     refreshGroupMessages(true);
@@ -1065,8 +1071,9 @@ public final class ChatActivity extends Activity {
         }
         if (request == Request.GROUP_CREATE && "ok".equals(status))
             message = "群组已创建，编号：" + frame.optLong("group_id");
-        if (request == Request.GROUP_SEND && "queued".equals(status)) {
-            completeGroupSend();
+        if (request == Request.GROUP_SEND
+                && ("queued".equals(status) || "offline".equals(status))) {
+            completeGroupSend(frame.optLong("message_id"));
             message = "群消息已发送";
         }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
@@ -1314,9 +1321,9 @@ public final class ChatActivity extends Activity {
         renderGroupComposer();
     }
 
-    private void completeGroupSend() {
+    private void completeGroupSend(long messageId) {
         if (pendingGroup == null) return;
-        pendingGroup.messages.addLast(new Message(pendingText, true));
+        pendingGroup.messages.addLast(new Message(pendingText, true, 0, messageId));
         pendingGroup.draft = "";
         pendingGroup.error = "";
         if (screen == Screen.GROUP_CHAT && selectedGroup == pendingGroup) {
@@ -1459,16 +1466,20 @@ public final class ChatActivity extends Activity {
         return android.text.format.DateFormat.getTimeFormat(this).format(message.time);
     }
 
-    private void addMessage(Conversation thread, String text, boolean outgoing) {
+    private void addMessage(Conversation thread, Message message) {
         if (thread.messages.size() >= MAX_MESSAGES) thread.messages.removeFirst();
-        thread.messages.addLast(new Message(text, outgoing));
+        thread.messages.addLast(message);
         conversations.remove(thread.user);
         conversations.put(thread.user, thread);
         if (screen == Screen.INBOX) refreshInbox();
         if (screen == Screen.CHAT && selected == thread) {
             int distance = messages.getHeight() - messageScroll.getHeight() - messageScroll.getScrollY();
-            refreshMessages(outgoing || distance < ui.dp(56));
+            refreshMessages(message.outgoing || distance < ui.dp(56));
         }
+    }
+
+    private void addMessage(Conversation thread, String text, boolean outgoing) {
+        addMessage(thread, new Message(text, outgoing));
     }
 
     private void switchAuth() {
@@ -1663,7 +1674,8 @@ public final class ChatActivity extends Activity {
             if (!token.isEmpty() && "message".equals(frame.optString("event")) && USERNAME.matcher(from).matches()) {
                 Conversation thread = thread(from);
                 if (selected != thread) thread.unread = Math.min(100, thread.unread + 1);
-                addMessage(thread, frame.optString("text"), false);
+                addMessage(thread, new Message(frame.optString("text"), false, 0,
+                        frame.optLong("id")));
                 if (screen == Screen.CHAT && selected == thread) sendReadReceipt(from);
             }
             return;
@@ -1699,7 +1711,7 @@ public final class ChatActivity extends Activity {
                 } else entryStatus(statusText(status), true);
                 break;
             case SEND:
-                completeSend(status);
+                completeSend(frame);
                 break;
             case CHANGE_PASSWORD:
                 if (passwordChange != null) passwordChange.complete(status);
@@ -1728,7 +1740,9 @@ public final class ChatActivity extends Activity {
         }
     }
 
-    private void completeSend(String status) {
+    private void completeSend(JSONObject frame) {
+        String status = frame.optString("status");
+        long messageId = frame.optLong("message_id");
         Conversation thread = pendingThread;
         String text = pendingText;
         pendingThread = null;
@@ -1736,7 +1750,7 @@ public final class ChatActivity extends Activity {
         if ("queued".equals(status)) {
             thread.draft = "";
             if (screen == Screen.CHAT && selected == thread) composer.setText("");
-            addMessage(thread, text, true);
+            addMessage(thread, new Message(text, true, 0, messageId));
         } else {
             thread.error = statusText(status);
         }

@@ -195,9 +195,9 @@ std::vector<std::string> Server::group_members(std::int64_t id) {
     return ::list_group_members(config_.accounts_db, id);
 }
 
-void Server::store_chat_message(const std::string& sender, const std::string& recipient,
-                                std::int64_t group_id, const std::string& text) {
-    ::store_chat_message(config_.accounts_db, sender, recipient, group_id, text);
+std::int64_t Server::store_chat_message(const std::string& sender, const std::string& recipient,
+                                        std::int64_t group_id, const std::string& text) {
+    return ::store_chat_message(config_.accounts_db, sender, recipient, group_id, text);
 }
 
 std::vector<ChatMessage> Server::chat_history(const std::string& user, const std::string& peer,

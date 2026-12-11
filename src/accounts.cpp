@@ -177,9 +177,9 @@ std::string create_token() {
     return token;
 }
 
-void store_chat_message(const std::string& path, const std::string& sender,
-                        const std::string& recipient, std::int64_t group_id,
-                        const std::string& text) {
+std::int64_t store_chat_message(const std::string& path, const std::string& sender,
+                                const std::string& recipient, std::int64_t group_id,
+                                const std::string& text) {
     auto db = connect(path, SQLITE_OPEN_READWRITE);
     auto stmt = prepare(db.get(), "INSERT INTO chat_messages(sender,recipient,group_id,text) VALUES(?,?,?,?)");
     sqlite3_bind_text(stmt.get(), 1, sender.c_str(), -1, SQLITE_TRANSIENT);
@@ -187,6 +187,7 @@ void store_chat_message(const std::string& path, const std::string& sender,
     sqlite3_bind_int64(stmt.get(), 3, group_id);
     sqlite3_bind_text(stmt.get(), 4, text.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(stmt.get()) != SQLITE_DONE) throw std::runtime_error("chat history write failed");
+    return sqlite3_last_insert_rowid(db.get());
 }
 
 std::vector<ChatMessage> list_chat_messages(const std::string& path, const std::string& user,

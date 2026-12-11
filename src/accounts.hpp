@@ -48,9 +48,9 @@ struct ChatMessage {
     std::string sender;
     std::string text;
 };
-void store_chat_message(const std::string& path, const std::string& sender,
-                        const std::string& recipient, std::int64_t group_id,
-                        const std::string& text);
+std::int64_t store_chat_message(const std::string& path, const std::string& sender,
+                                const std::string& recipient, std::int64_t group_id,
+                                const std::string& text);
 std::vector<ChatMessage> list_chat_messages(const std::string& path,
                                             const std::string& user,
                                             const std::string& peer,
