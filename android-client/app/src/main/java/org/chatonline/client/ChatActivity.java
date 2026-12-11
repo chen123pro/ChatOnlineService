@@ -1347,6 +1347,10 @@ public final class ChatActivity extends Activity {
         TextView title = preview(selected.user, 19, INK, true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         ui.add(identity, title, 0);
+        identity.removeAllViews();
+        ui.add(identity, title, 0);
+        boolean online = Boolean.TRUE.equals(onlineFriends.get(selected.user));
+        ui.add(identity, ui.text(online ? "在线" : "离线", 12, online ? ACCENT : MUTED, false), 3);
         ui.add(identity, ui.text("在线私聊", 12, MUTED, false), 0);
         ui.add(page, header, 0);
         divider();
@@ -1435,6 +1439,12 @@ public final class ChatActivity extends Activity {
             TextView timestamp = ui.text(meta, 11, MUTED, false);
             timestamp.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             ui.add(bubble, timestamp, 2);
+            if (!message.outgoing) {
+                TextView senderAvatar = ui.avatar(selected.user, 28);
+                LinearLayout.LayoutParams avatarParams = (LinearLayout.LayoutParams) senderAvatar.getLayoutParams();
+                avatarParams.rightMargin = ui.dp(7);
+                line.addView(senderAvatar, avatarParams);
+            }
             line.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
             ui.add(messages, line, 8);
         }
