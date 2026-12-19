@@ -1,4 +1,5 @@
 """Black-box Linux integration test. No external server, credentials or public network required."""
+import base64
 import contextlib
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
@@ -22,16 +24,24 @@ class Client:
     def __init__(self, address, tls):
         self.sock = tls.wrap_socket(socket.create_connection(address, 8), server_hostname=address[0])
         self.frames = self.sock.makefile("rb")
+        self.events = deque()
 
     def send(self, **fields):
         self.sock.sendall(json.dumps(fields).encode() + b"\n")
 
-    def recv(self):
+    def read_frame(self):
         return json.loads(self.frames.readline())
+
+    def recv(self):
+        return self.events.popleft() if self.events else self.read_frame()
 
     def call(self, **fields):
         self.send(**fields)
-        return self.recv()
+        while True:
+            frame = self.read_frame()
+            if "event" not in frame:
+                return frame
+            self.events.append(frame)
 
     def close(self):
         self.frames.close()
@@ -106,20 +116,36 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(d.call(op="register", user="alice", password=PASSWORD)["status"], "name_taken")
             self.assertEqual(d.call(op="login", user="alice", password="incorrect-password")["status"],
                              "invalid_credentials")
-            self.assertEqual(d.call(op="login", user="alice", password=PASSWORD)["status"], "already_online")
+            second = d.call(op="login", user="alice", password=PASSWORD)
+            self.assertEqual(second["status"], "ok")
+            self.assertNotEqual(second["token"], tokens["alice"])
             self.assertEqual(d.call(op="send", token=tokens["alice"], to="bob", text=TEXT)["status"], "unauthorized")
             for sender, recipient, name, target in [(a, b, "alice", "bob"), (b, a, "bob", "alice")]:
-                self.assertEqual(sender.call(op="send", token=tokens[name], to=target, text=TEXT)["status"], "queued")
-                self.assertEqual(recipient.recv(), dict(event="message", text=TEXT, **{"from": name}))
+                result = sender.call(op="send", token=tokens[name], to=target, text=TEXT)
+                self.assertEqual(result["status"], "queued")
+                event = recipient.recv()
+                self.assertEqual((event["event"], event["id"], event["from"], event["text"]),
+                                 ("message", result["message_id"], name, TEXT))
+                if target == "alice":
+                    self.assertEqual(d.recv()["id"], result["message_id"])
             self.assertFalse(select.select([c.sock], [], [], .15)[0])
             self.assertEqual(a.call(op="send", token="wrong", to="bob", text=TEXT)["status"], "unauthorized")
-            self.assertEqual(a.call(op="send", token=tokens["alice"], to="absent", text=TEXT)["status"], "offline")
+            self.assertEqual(a.call(op="send", token=tokens["alice"], to="absent", text=TEXT)["status"], "not_found")
             b.close()
             end = time.monotonic() + 3
-            while a.call(op="send", token=tokens["alice"], to="bob", text=TEXT)["status"] != "offline":
+            a.call(op="friend_request", token=tokens["alice"], user="bob")
+            b = connect()
+            bob_token = b.call(op="login", user="bob", password=PASSWORD)["token"]
+            self.assertEqual(b.call(op="friend_accept", token=bob_token, user="alice")["status"], "ok")
+            b.close()
+            while a.call(op="friend_status", token=tokens["alice"])["friends"] != [{"user": "bob", "online": False}]:
                 self.assertLess(time.monotonic(), end)
                 time.sleep(.05)
-            self.assertIn("token", d.call(op="login", user="bob", password=PASSWORD))
+            offline = a.call(op="send", token=tokens["alice"], to="bob", text=TEXT)
+            self.assertEqual(offline["status"], "queued")
+            b = connect()
+            self.assertIn("token", b.call(op="login", user="bob", password=PASSWORD))
+            self.assertEqual(b.recv()["id"], offline["message_id"])
         with self.server():
             a = Client(self.address, self.tls)
             try:
@@ -135,6 +161,72 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(all({"ts", "level", "event"} <= e.keys() for e in events))
         self.assertTrue({"server_ready", "server_stopped", "message_queued", "login", "authorization_denied"}
                         <= {e["event"] for e in events})
+
+    def test_reliable_send_sync_and_receipt(self):
+        capabilities = ["rid", "idempotent_send", "history_page", "account_sync", "receipts",
+                        "group_info", "retractions", "attachments"]
+        with self.server(), contextlib.ExitStack() as clients:
+            def login(name, register=False):
+                client = Client(self.address, self.tls)
+                clients.callback(client.close)
+                if register:
+                    self.assertEqual(client.call(op="register", user=name, password=PASSWORD)["status"], "ok")
+                response = client.call(op="login", user=name, password=PASSWORD, capabilities=capabilities)
+                self.assertEqual(set(response["capabilities"]), set(capabilities))
+                return client, response["token"]
+
+            a, at = login("alice", True)
+            b, bt = login("bob", True)
+            intent = "f24da10d-a645-4ed7-9d6e-ae652d911190"
+            fields = dict(op="send", to="bob", text=TEXT, client_msg_id=intent)
+            first = a.call(token=at, rid=1, **fields)
+            self.assertEqual(first["status"], "queued")
+            self.assertEqual(first["rid"], 1)
+            self.assertEqual(b.recv()["id"], first["message_id"])
+            other_a, oat = login("alice")
+            repeated = other_a.call(token=oat, rid=2, **fields)
+            self.assertEqual(repeated, {**first, "rid": 2})
+            changed = other_a.call(token=oat, rid=3, **{**fields, "text": "different text"})
+            self.assertEqual(changed, {"status": "id_conflict", "rid": 3})
+            self.assertFalse(select.select([b.sock], [], [], .15)[0])
+            page = b.call(op="sync", token=bt, rid=4, after_cursor=0)
+            self.assertEqual([item["id"] for item in page["events"]], [first["message_id"]])
+            self.assertNotIn("client_msg_id", page["events"][0])
+            tail = b.call(op="sync", token=bt, rid=5, after_cursor=page["next_cursor"])
+            self.assertEqual(tail["events"], [])
+            self.assertEqual(b.call(op="receipt", token=bt, rid=6, peer="alice",
+                                    through_id=first["message_id"], kind="read")["status"], "ok")
+            receipt = a.recv()
+            self.assertEqual((receipt["event"], receipt["read"]), ("receipt", first["message_id"]))
+            self.assertEqual(b.recv()["event"], "receipt")
+            history = a.call(op="history", token=at, rid=7, peer="bob")
+            self.assertEqual(history["read_through"], first["message_id"])
+            asset = "00a2cfba-33be-4f73-827c-2afa2cb1db25"
+            data = bytes(range(256)) * 15
+            for offset in range(0, len(data), 3072):
+                put = a.call(op="asset_put", token=at, rid=8 + offset, asset_id=asset, name="sample.bin",
+                             size=len(data), offset=offset,
+                             data=base64.b64encode(data[offset:offset + 3072]).decode("ascii"))
+                self.assertEqual(put["status"], "ok")
+            sent = a.call(op="send", token=at, rid=10, to="bob", text="sample.bin", asset_id=asset,
+                          client_msg_id="d83bd540-8969-4ce7-8d03-aa49528dec41")
+            self.assertEqual(sent["status"], "queued")
+            message_id = sent["message_id"]
+            event = b.recv()
+            self.assertEqual(event["attachment"], {"name": "sample.bin", "size": len(data)})
+            downloaded = bytearray()
+            for offset in range(0, len(data), 3072):
+                part = b.call(op="asset_get", token=bt, rid=11 + offset, offset=offset, message_id=message_id)
+                downloaded.extend(base64.b64decode(part["data"]))
+            self.assertEqual(downloaded, data)
+            self.assertEqual(a.call(op="retract", token=at, rid=12, message_id=message_id)["status"], "ok")
+            notice = b.recv()
+            self.assertEqual((notice["event"], notice["target_id"]), ("retracted", message_id))
+            self.assertEqual(b.call(op="asset_get", token=bt, rid=13, offset=0,
+                                    message_id=message_id)["status"], "not_found")
+            recovered = b.call(op="sync", token=bt, rid=14, after_cursor=first["message_id"])
+            self.assertEqual(recovered["events"][0]["text"], "消息已撤回")
+            self.assertEqual(recovered["events"][1]["target_id"], message_id)
 
     def test_change_password(self):
         replacement = "new-integration-password"
