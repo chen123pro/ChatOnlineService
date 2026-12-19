@@ -107,5 +107,7 @@ final class ChatConnection implements AutoCloseable {
         listener.disconnected(reason);
     }
 
+    void abort(String reason) { finish(reason); }
+
     @Override public void close() { finish("已断开"); }
 }

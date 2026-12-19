@@ -67,13 +67,18 @@ public final class ChatActivity extends Activity {
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
         FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND,
-        HISTORY_CHAT, HISTORY_GROUP, FRIEND_STATUS }
+        HISTORY_CHAT, HISTORY_GROUP, FRIEND_STATUS, OPEN_REQUESTS, SYNC_ROOMS, SYNC, OUTBOX_SEND,
+        GROUP_INFO, GROUP_RENAME, RETRACT, ASSET, RECEIPTS_STATE }
 
     private static final class Message {
         long id;
-        final String text;
+        String text;
         final boolean outgoing;
         boolean read;
+        boolean delivered;
+        boolean retracted;
+        String attachmentName;
+        long attachmentSize;
         final Date time = new Date();
 
         Message(String text, boolean outgoing) {
@@ -86,7 +91,7 @@ public final class ChatActivity extends Activity {
             this.text = text;
             this.outgoing = outgoing;
             this.read = !outgoing;
-            this.time.setTime(seconds * 1000L);
+            if (seconds > 0) this.time.setTime(seconds * 1000L);
         }
 
         Message(String text, boolean outgoing, long seconds, long id) {
@@ -102,18 +107,22 @@ public final class ChatActivity extends Activity {
         String draft = "";
         String error = "";
         boolean historyLoaded;
+        boolean hasOlder;
+        long deliveredThrough, readThrough, localReadThrough, syncThrough;
+        long receiptRequested, receivedRequested;
 
         Conversation(String user) { this.user = user; }
     }
 
     private static final class GroupConversation {
         final long id;
-        final String name;
+        String name;
         final ArrayDeque<Message> messages = new ArrayDeque<>();
         int unread;
         String draft = "";
         String error = "";
         boolean historyLoaded;
+        boolean hasOlder;
 
         GroupConversation(long id, String name) { this.id = id; this.name = name; }
     }
@@ -121,6 +130,10 @@ public final class ChatActivity extends Activity {
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
     private final Map<Long, GroupConversation> groupConversations = new LinkedHashMap<>();
     private final Map<String, Boolean> onlineFriends = new LinkedHashMap<>();
+    private final java.util.Set<String> contacts = new java.util.LinkedHashSet<>();
+    private final java.util.Set<Long> rooms = new java.util.LinkedHashSet<>();
+    private final Map<Long,Long> roomStarts = new LinkedHashMap<>();
+    private java.util.Set<Long> hiddenMessages = new java.util.HashSet<>();
     private ChatUi ui;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
@@ -137,7 +150,31 @@ public final class ChatActivity extends Activity {
     private Conversation selected, pendingThread;
     private GroupConversation selectedGroup, pendingGroup;
     private ChatConnection connection;
+    private ChatStore chatStore;
+    private boolean reliableSend, accountSync, receipts, historyPaging, restoreCache, roomsDirty, roomDetails;
+    private boolean canRetract;
+    private boolean attachments;
+    private AttachmentTransfer transfer, downloadReady;
+    private String pickerPeer;
+    private long pickerGroup;
+    private int pickerGeneration;
+    private static final int PICK_ATTACHMENT = 41, SAVE_ATTACHMENT = 42;
+    private static final String CHAT_CHANNEL = "chat_updates";
+    private boolean foreground;
+    private boolean recoveringSession;
     private Request pending;
+    private int passiveResponses;
+    private ChatStore.Outgoing sendingItem;
+    private final Runnable responseTimeout = () -> {
+        if (connection != null && (pending != null || passiveResponses != 0))
+            connection.abort("响应超时，发送结果待确认");
+    };
+    private String reconnectAccount = "", reconnectSecret = "";
+    private int reconnectAttempt;
+    private final Runnable reconnect = this::startConnection;
+    private Conversation historyThread;
+    private GroupConversation historyGroup;
+    private long historyBefore;
     private Request pendingGroupAction;
     private boolean contactsLoaded;
     private int pendingFriendRequests;
@@ -156,6 +193,7 @@ public final class ChatActivity extends Activity {
         super.onCreate(saved);
         ui = new ChatUi(this);
         rememberedLogin = new RememberedLogin(this);
+        chatStore = new ChatStore(this);
         heartbeatHandler = new Handler(Looper.getMainLooper());
         address = SERVER_ADDRESS;
         endpointPort = Integer.toString(SERVER_PORT);
@@ -451,9 +489,9 @@ public final class ChatActivity extends Activity {
         nav.setBackgroundColor(WHITE);
         nav.setElevation(ui.dp(5));
         ui.pad(nav, 10, 6, 10, 8);
-        for (Screen target : new Screen[]{Screen.INBOX, Screen.CONTACTS, Screen.DISCOVER, Screen.ME}) {
-            String label = target == Screen.INBOX ? "微信\n会话" : target == Screen.CONTACTS ? "通讯录" :
-                    target == Screen.DISCOVER ? "发现" : "我";
+        for (Screen target : new Screen[]{Screen.INBOX, Screen.DISCOVER, Screen.CONTACTS, Screen.ME}) {
+            String label = target == Screen.INBOX ? "消息" : target == Screen.CONTACTS ? "通讯录" :
+                    target == Screen.DISCOVER ? "聊天室" : "我";
             nav.addView(navItem(label, target, active), new LinearLayout.LayoutParams(0, -2, 1));
         }
         page.addView(nav, new LinearLayout.LayoutParams(-1, -2));
@@ -464,23 +502,19 @@ public final class ChatActivity extends Activity {
         header.setBackgroundColor(PAPER);
         ui.pad(header, 20, 18, 20, 14);
         ui.add(header, ui.text("通讯录", 30, INK, true), 0);
-        ui.add(header, ui.text("好友与群聊都在这里", 14, MUTED, false), 5);
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout content = ui.column();
         ui.pad(content, 20, 12, 20, 18);
-        ui.add(content, ui.button("新的朋友", false, v -> requestSocial(Request.FRIEND_REQUESTS,
+        ui.add(content, ui.button("新的朋友", false, v -> requestSocial(Request.OPEN_REQUESTS,
                 json("op", "friend_requests", "token", token))), 0);
         ui.add(content, ui.button("添加好友", true, v -> promptFriend("发送好友请求", Request.FRIEND_REQUEST)), 8);
         ui.add(content, ui.text("我的好友", 15, MUTED, true), 22);
-        if (conversations.isEmpty()) {
+        if (contacts.isEmpty()) {
             ui.add(content, ui.text("还没有好友会话", 15, INK, true), 8);
             ui.add(content, ui.text("添加好友后，可以在这里快速发起聊天", 14, MUTED, false), 4);
         } else {
-            for (Conversation thread : conversations.values()) ui.add(content, contactRow(thread), 8);
+            for (String name : contacts) ui.add(content, contactRow(name), 8);
         }
-        ui.add(content, ui.text("群聊", 15, MUTED, true), 22);
-        if (groupConversations.isEmpty()) ui.add(content, ui.text("还没有加入群聊", 14, MUTED, false), 8);
-        else for (GroupConversation group : groupConversations.values()) ui.add(content, groupRow(group), 8);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -493,20 +527,19 @@ public final class ChatActivity extends Activity {
             requestSocial(Request.FRIEND_REQUESTS, json("op", "friend_requests", "token", token));
     }
 
-    private View contactRow(Conversation thread) {
+    private View contactRow(String name) {
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 16, LINE));
         row.setElevation(ui.dp(1));
         ui.pad(row, 12, 12, 12, 12);
-        row.addView(ui.avatar(thread.user, 44));
+        row.addView(ui.avatar(name, 44));
         LinearLayout info = ui.column();
         ui.pad(info, 12, 0, 0, 0);
-        ui.add(info, ui.text(thread.user, 16, INK, true), 0);
-        ui.add(info, ui.text("点击发起聊天", 13, MUTED, false), 4);
-        boolean online = Boolean.TRUE.equals(onlineFriends.get(thread.user));
+        ui.add(info, ui.text(name, 16, INK, true), 0);
+        boolean online = Boolean.TRUE.equals(onlineFriends.get(name));
         ui.add(info, ui.text(online ? "在线" : "离线", 12, online ? ACCENT : MUTED, false), 3);
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-        row.setOnClickListener(v -> openChat(thread));
+        row.setOnClickListener(v -> openChat(thread(name)));
         return row;
     }
 
@@ -514,22 +547,19 @@ public final class ChatActivity extends Activity {
         LinearLayout header = ui.column();
         header.setBackgroundColor(PAPER);
         ui.pad(header, 20, 18, 20, 14);
-        ui.add(header, ui.text("发现", 30, INK, true), 0);
-        ui.add(header, ui.text("探索聊天中的更多能力", 14, MUTED, false), 5);
+        ui.add(header, ui.text("聊天室", 30, INK, true), 0);
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout content = ui.column();
         ui.pad(content, 20, 14, 20, 18);
-        friendRequestSummary = ui.text("正在同步好友申请…", 13, MUTED, false);
-        ui.add(content, friendRequestSummary, 0);
-        addFeatureCard(content, "新的朋友", "处理好友申请", v -> requestSocial(Request.FRIEND_REQUESTS,
-                json("op", "friend_requests", "token", token)));
-        addFeatureCard(content, "群聊管理", "创建群聊或管理群成员", v -> showGroupsMenu());
-        addFeatureCard(content, "消息搜索", "在当前会话列表中快速查找", v -> show(Screen.INBOX));
+        ui.add(content, ui.button("创建聊天室", true, v -> promptGroupCreate()), 0);
+        ui.add(content, ui.button("刷新聊天室", false, v -> requestSocial(Request.SYNC_ROOMS,
+                json("op","groups","token",token))), 8);
+        for (long id : rooms) ui.add(content, groupRow(groupThread(id)), 10);
+        if (rooms.isEmpty()) ui.add(content,ui.text("还没有加入聊天室",14,MUTED,false),18);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addBottomNav(Screen.DISCOVER);
-        requestSocial(Request.FRIEND_REQUESTS, json("op", "friend_requests", "token", token));
     }
 
     private void addFeatureCard(LinearLayout parent, String title, String subtitle, View.OnClickListener action) {
@@ -552,6 +582,7 @@ public final class ChatActivity extends Activity {
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout content = ui.column();
         ui.pad(content, 20, 14, 20, 18);
+        ui.add(content,ui.button("消息通知设置",false,v -> openNotificationSettings()),0);
         LinearLayout profile = ui.row();
         profile.setBackground(ui.rounded(WHITE, 20, LINE));
         profile.setElevation(ui.dp(1));
@@ -691,6 +722,7 @@ public final class ChatActivity extends Activity {
                 .setNegativeButton("返回", null)
                 .setPositiveButton("退出登录", (window, which) -> {
                     if (connection != null) connection.close();
+                    else finishSession("已断开");
                 }).create();
         showDialog(dialog);
     }
@@ -748,7 +780,7 @@ public final class ChatActivity extends Activity {
                 return;
             }
             try {
-                connection.send(json("op", "change_password", "token", token,
+                writeRequest(json("op", "change_password", "token", token,
                         "current_password", oldPassword, "new_password", newPassword));
                 pending = Request.CHANGE_PASSWORD;
                 setWaiting(true);
@@ -936,9 +968,16 @@ public final class ChatActivity extends Activity {
 
     private void requestSocial(Request request, JSONObject payload) {
         if (connection == null || pending != null) return;
+        if (request == Request.GROUP_SEND && reliableSend) {
+            queueMessage("",payload.optLong("group_id"),payload.optString("text"),false);
+            return;
+        }
         try {
-            connection.send(payload);
+            writeRequest(payload);
             pending = request;
+            if (request == Request.HISTORY_CHAT) historyThread = selected;
+            if (request == Request.HISTORY_GROUP) historyGroup = selectedGroup;
+            if (historyThread != null || historyGroup != null) historyBefore = payload.optLong("before_id");
         } catch (IllegalArgumentException | IllegalStateException e) {
             Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -952,8 +991,11 @@ public final class ChatActivity extends Activity {
     private void sendHeartbeat() {
         if (connection != null && !token.isEmpty() && pending == null) {
             try {
-                connection.send(json("op", "ping", "token", token));
-                pending = Request.PING;
+                if (accountSync) requestSocial(Request.SYNC_ROOMS, json("op","groups","token",token));
+                else if (!sendOutbox()) {
+                    writeRequest(json("op", "ping", "token", token));
+                    pending = Request.PING;
+                }
             } catch (IllegalArgumentException | IllegalStateException ignored) {
                 // The connection callback reports the actual disconnect reason.
             }
@@ -963,12 +1005,24 @@ public final class ChatActivity extends Activity {
 
     private void completeSocial(Request request, JSONObject frame) {
         String status = frame.optString("status");
+        if (request == Request.GROUP_INFO) {
+            if ("ok".equals(status)) showGroupInfo(frame);
+            else Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (request == Request.GROUP_RENAME && "ok".equals(status)) requestRoomRefresh();
+        if (request == Request.RETRACT) {
+            if (!"ok".equals(status)) Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+            return;
+        }
         if (request == Request.FRIENDS) {
             JSONArray values = frame.optJSONArray("friends");
             if (screen == Screen.CONTACTS) {
+                if (!"ok".equals(status) || values == null) return;
+                contacts.clear();
                 for (int i = 0; values != null && i < values.length(); ++i) {
                     String name = values.optString(i);
-                    if (USERNAME.matcher(name).matches()) thread(name);
+                    if (USERNAME.matcher(name).matches()) contacts.add(name);
                 }
                 requestSocial(Request.FRIEND_STATUS, json("op", "friend_status", "token", token));
                 return;
@@ -990,6 +1044,11 @@ public final class ChatActivity extends Activity {
             requestSocial(Request.GROUPS, json("op", "groups", "token", token));
             return;
         }
+        if (request == Request.OPEN_REQUESTS) {
+            if ("ok".equals(status)) showFriendRequests(frame.optJSONArray("requests"));
+            else Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+            return;
+        }
         if (request == Request.FRIEND_REQUESTS) {
             if (screen == Screen.CONTACTS || screen == Screen.DISCOVER) {
                 JSONArray requests = frame.optJSONArray("requests");
@@ -1005,54 +1064,124 @@ public final class ChatActivity extends Activity {
             return;
         }
         if (request == Request.HISTORY_CHAT || request == Request.HISTORY_GROUP) {
+            Conversation targetThread = historyThread;
+            GroupConversation targetGroup = historyGroup;
+            boolean older = historyBefore > 0;
+            historyThread = null;
+            historyGroup = null;
             JSONArray history = frame.optJSONArray("messages");
             if ("ok".equals(status) && history != null) {
-                if (request == Request.HISTORY_CHAT && selected != null) {
-                    selected.messages.clear();
+                if (request == Request.HISTORY_CHAT && targetThread != null) {
+                    ArrayDeque<Message> merged = new ArrayDeque<>();
                     for (int i = 0; i < history.length(); ++i) {
                         JSONObject item = history.optJSONObject(i);
-                        if (item == null) continue;
+                        if (item == null || hiddenMessages.contains(item.optLong("id"))) continue;
                         String from = item.optString("from");
                         Message message = new Message(item.optString("text"),
                                 account.equals(from), item.optLong("time"), item.optLong("id"));
-                        message.read = true;
-                        selected.messages.addLast(message);
+                        message.retracted = item.optBoolean("retracted");
+                        readAttachment(message,item);
+                        merged.addLast(message);
                     }
-                    selected.historyLoaded = true;
-                    refreshMessages(true);
-                    sendReadReceipt(selected.user);
-                } else if (request == Request.HISTORY_GROUP && selectedGroup != null) {
-                    selectedGroup.messages.clear();
+                    mergeHistory(targetThread.messages, merged);
+                    targetThread.deliveredThrough = Math.max(targetThread.deliveredThrough,frame.optLong("received_through"));
+                    targetThread.readThrough = Math.max(targetThread.readThrough,frame.optLong("read_through"));
+                    targetThread.localReadThrough = Math.max(targetThread.localReadThrough,frame.optLong("local_read_through"));
+                    updateReceiptLabels(targetThread);
+                    targetThread.historyLoaded = true;
+                    targetThread.hasOlder = historyPaging && frame.optBoolean("has_more");
+                    if (screen == Screen.CHAT && selected == targetThread) {
+                        refreshMessages(!older);
+                        messageScroll.post(this::sendVisibleReceipt);
+                    }
+                } else if (request == Request.HISTORY_GROUP && targetGroup != null) {
+                    ArrayDeque<Message> merged = new ArrayDeque<>();
                     for (int i = 0; i < history.length(); ++i) {
                         JSONObject item = history.optJSONObject(i);
-                        if (item == null) continue;
+                        if (item == null || hiddenMessages.contains(item.optLong("id"))) continue;
                         String from = item.optString("from");
                         String text = account.equals(from) ? item.optString("text")
                                 : from + "：" + item.optString("text");
-                        selectedGroup.messages.addLast(new Message(text, account.equals(from),
-                                item.optLong("time"), item.optLong("id")));
+                        Message message = new Message(text, account.equals(from),item.optLong("time"),item.optLong("id"));
+                        message.retracted = item.optBoolean("retracted");
+                        readAttachment(message,item);
+                        merged.addLast(message);
                     }
-                    selectedGroup.historyLoaded = true;
-                    refreshGroupMessages(true);
+                    mergeHistory(targetGroup.messages, merged);
+                    targetGroup.historyLoaded = true;
+                    targetGroup.hasOlder = historyPaging && frame.optBoolean("has_more");
+                    if (screen == Screen.GROUP_CHAT && selectedGroup == targetGroup) refreshGroupMessages(!older);
                 }
             } else if (!"ok".equals(status)) {
                 Toast.makeText(this, statusText(status), Toast.LENGTH_LONG).show();
             }
             return;
         }
+        if (request == Request.SYNC_ROOMS) {
+            JSONArray values = frame.optJSONArray("groups");
+            if ("ok".equals(status) && values != null) {
+                rooms.clear();
+                roomStarts.clear();
+                JSONArray starts = frame.optJSONArray("room_starts");
+                for (int i = 0; starts != null && i < starts.length(); ++i) {
+                    JSONObject start = starts.optJSONObject(i);
+                    if (start != null) roomStarts.put(start.optLong("group_id"),start.optLong("after_id"));
+                }
+                for (int i = 0; i < values.length(); ++i) {
+                    String value = values.optString(i);
+                    int split = value.indexOf(':');
+                    if (split <= 0) continue;
+                    try {
+                        long id = Long.parseLong(value.substring(0, split));
+                        rooms.add(id);
+                        groupThread(id, value.substring(split + 1));
+                    } catch (NumberFormatException ignored) { }
+                }
+                groupConversations.keySet().retainAll(rooms);
+                for (GroupConversation room : groupConversations.values()) {
+                    Long start = roomStarts.get(room.id);
+                    if (start != null) room.messages.removeIf(message -> message.id <= start);
+                }
+                if (restoreCache) {
+                    restoreCache = false;
+                    try {
+                        long cursor = chatStore.cursor(cacheScope());
+                        for (JSONObject event : chatStore.recent(cacheScope())) {
+                            applyMessageEvent(event,true);
+                            if (event.optLong("id") <= cursor) recordSyncedIncoming(event);
+                        }
+                    } catch (android.database.SQLException | IllegalStateException e) {
+                        Toast.makeText(this,"无法读取本机聊天缓存",Toast.LENGTH_SHORT).show();
+                    }
+                }
+                if (selectedGroup != null && !rooms.contains(selectedGroup.id)) {
+                    selectedGroup = null;
+                    show(Screen.DISCOVER);
+                } else if (screen == Screen.DISCOVER) show(Screen.DISCOVER);
+                else if (screen == Screen.INBOX) refreshInbox();
+                openNotification();
+                if (receipts) requestReceipts("");
+                else if (accountSync) requestSync();
+            }
+            return;
+        }
         if (request == Request.GROUPS) {
             JSONArray groups = frame.optJSONArray("groups");
-            if (screen == Screen.CONTACTS) {
+            if (screen == Screen.CONTACTS || screen == Screen.DISCOVER) {
                 for (int i = 0; groups != null && i < groups.length(); ++i) {
                     String value = groups.optString(i);
                     int separator = value.indexOf(':');
                     if (separator <= 0) continue;
                     try {
-                        groupThread(Long.parseLong(value.substring(0, separator)), value.substring(separator + 1));
+                        long id = Long.parseLong(value.substring(0, separator));
+                        rooms.add(id);
+                        groupThread(id, value.substring(separator + 1));
                     } catch (NumberFormatException ignored) { }
                 }
-                contactsLoaded = true;
-                show(Screen.CONTACTS);
+                contactsLoaded = screen == Screen.CONTACTS;
+                if (screen == Screen.DISCOVER) {
+                    if (!rooms.isEmpty()) show(Screen.DISCOVER);
+                } else show(Screen.CONTACTS);
                 return;
             }
             if (pendingGroupAction != null) {
@@ -1069,14 +1198,32 @@ public final class ChatActivity extends Activity {
             onlineFriends.clear();
             if (screen == Screen.CONTACTS) show(Screen.CONTACTS);
         }
-        if (request == Request.GROUP_CREATE && "ok".equals(status))
+        if (request == Request.GROUP_CREATE && "ok".equals(status)) {
             message = "群组已创建，编号：" + frame.optLong("group_id");
+            requestRoomRefresh();
+        }
         if (request == Request.GROUP_SEND
                 && ("queued".equals(status) || "offline".equals(status))) {
-            completeGroupSend(frame.optLong("message_id"));
-            message = "群消息已发送";
+            completeGroupSend(frame.optLong("message_id"),frame.optLong("time"));
+            message = "offline".equals(status) ? "已保存，暂无其他群成员" : "群消息已发送";
+        } else if (request == Request.GROUP_SEND && pendingGroup != null) {
+            pendingGroup.error = message;
+            pendingGroup = null;
+            pendingText = "";
+            if (screen == Screen.GROUP_CHAT) renderGroupComposer();
         }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private static void mergeHistory(ArrayDeque<Message> timeline, ArrayDeque<Message> history) {
+        java.util.Set<Long> known = new java.util.HashSet<>();
+        for (Message message : history) if (message.id > 0) known.add(message.id);
+        for (Message message : timeline)
+            if (message.id == 0 || known.add(message.id)) history.addLast(message);
+        ArrayList<Message> ordered = new ArrayList<>(history);
+        ordered.sort(Comparator.comparingLong(message -> message.id > 0 ? message.id : Long.MAX_VALUE));
+        timeline.clear();
+        timeline.addAll(ordered);
     }
 
     private void showFriendRequests(JSONArray values) {
@@ -1193,8 +1340,8 @@ public final class ChatActivity extends Activity {
         selected = thread;
         thread.unread = 0;
         show(Screen.CHAT);
-        if (!thread.historyLoaded)
-            requestSocial(Request.HISTORY_CHAT, json("op", "history", "token", token, "peer", thread.user));
+        if (!thread.historyLoaded || receipts) requestHistory(0);
+        else sendVisibleReceipt();
     }
 
     private void openGroup(long id, String name) {
@@ -1205,13 +1352,94 @@ public final class ChatActivity extends Activity {
         }
         selectedGroup.unread = 0;
         show(Screen.GROUP_CHAT);
-        if (!selectedGroup.historyLoaded) {
-            JSONObject history = json("op", "history", "token", token);
-            try {
-                history.put("group_id", id);
-                requestSocial(Request.HISTORY_GROUP, history);
-            } catch (JSONException e) {
-                Toast.makeText(this, "历史记录请求格式错误", Toast.LENGTH_LONG).show();
+        if (!selectedGroup.historyLoaded) requestHistory(0);
+    }
+
+    private void requestHistory(long before) {
+        try {
+            boolean group = screen == Screen.GROUP_CHAT && selectedGroup != null;
+            if (!group && (screen != Screen.CHAT || selected == null)) return;
+            JSONObject history = json("op","history","token",token);
+            if (group) history.put("group_id",selectedGroup.id);
+            else history.put("peer",selected.user);
+            if (before > 0) history.put("before_id",before);
+            requestSocial(group ? Request.HISTORY_GROUP : Request.HISTORY_CHAT,history);
+        } catch (JSONException e) {
+            Toast.makeText(this,"历史记录请求格式错误",Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void requestGroupInfo(long id, String after) {
+        try {
+            JSONObject request = json("op","group_info","token",token,"after_member",after);
+            request.put("group_id",id);
+            requestSocial(Request.GROUP_INFO,request);
+        } catch (JSONException e) {
+            Toast.makeText(this,"无法请求聊天室详情",Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showGroupInfo(JSONObject frame) {
+        long id = frame.optLong("group_id");
+        JSONArray members = frame.optJSONArray("members");
+        if (id <= 0 || members == null || screen != Screen.GROUP_CHAT ||
+                selectedGroup == null || selectedGroup.id != id) return;
+        String owner = frame.optString("owner");
+        String[] names = new String[members.length()];
+        for (int i = 0; i < names.length; ++i) names[i] = members.optString(i);
+        AlertDialog.Builder details = new AlertDialog.Builder(this)
+                .setTitle(frame.optString("name") + " · " + frame.optLong("member_count") + " 人")
+                .setItems(names,(dialog,which) -> {
+                    if (!account.equals(owner) || names[which].equals(owner)) return;
+                    changeRoomMember(id,names[which],false);
+                }).setNegativeButton("关闭",null);
+        if (frame.optBoolean("has_more") && names.length > 0)
+            details.setNeutralButton("下一页",(dialog,which) -> requestGroupInfo(id,names[names.length-1]));
+        if (account.equals(owner)) details.setPositiveButton("管理",(dialog,which) -> {
+            showDialog(new AlertDialog.Builder(this).setTitle("管理聊天室")
+                    .setItems(new String[]{"添加成员","修改名称"},(menu,choice) -> {
+                        if (choice == 0) promptGroupMember(Request.GROUP_ADD,id);
+                        else renameRoom(id);
+                    }).create());
+        });
+        showDialog(details.create());
+    }
+
+    private void changeRoomMember(long id, String member, boolean add) {
+        showDialog(new AlertDialog.Builder(this).setTitle((add ? "添加 " : "移除 ") + member)
+                .setNegativeButton("取消",null).setPositiveButton("确认",(dialog,which) -> {
+                    try {
+                        JSONObject request = json("op",add ? "group_add" : "group_remove","token",token,"user",member);
+                        request.put("group_id",id);
+                        requestSocial(add ? Request.GROUP_ADD : Request.GROUP_REMOVE,request);
+                    } catch (JSONException e) {
+                        Toast.makeText(this,"无法提交成员变更",Toast.LENGTH_SHORT).show();
+                    }
+                }).create());
+    }
+
+    private void renameRoom(long id) {
+        EditText input = ui.input("新名称",InputType.TYPE_CLASS_TEXT);
+        showDialog(new AlertDialog.Builder(this).setTitle("修改聊天室名称").setView(input)
+                .setNegativeButton("取消",null).setPositiveButton("保存",(dialog,which) -> {
+                    try {
+                        JSONObject request = json("op","group_rename","token",token,"name",value(input).trim());
+                        request.put("group_id",id);
+                        requestSocial(Request.GROUP_RENAME,request);
+                    } catch (JSONException e) {
+                        Toast.makeText(this,"无法提交聊天室名称",Toast.LENGTH_SHORT).show();
+                    }
+                }).create());
+    }
+
+    private void historyControl(ArrayDeque<Message> timeline, boolean loaded, boolean more) {
+        if (!loaded) ui.add(messages,ui.button("加载历史",false,v -> requestHistory(0)),4);
+        else if (more) {
+            for (Message message : timeline) {
+                if (message.id > 0) {
+                    ui.add(messages,ui.button("加载更早消息",false,v -> requestHistory(message.id)),4);
+                    break;
+                }
             }
         }
     }
@@ -1232,6 +1460,11 @@ public final class ChatActivity extends Activity {
         header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
         ui.add(identity, preview(selectedGroup.name, 19, INK, true), 0);
         ui.add(identity, ui.text("群聊 · 编号 " + selectedGroup.id, 12, MUTED, false), 0);
+        if (roomDetails) header.addView(ui.button("详情",false,v -> requestGroupInfo(selectedGroup.id,"")));
+        identity.setOnLongClickListener(v -> {
+            searchTimeline(selectedGroup.messages);
+            return true;
+        });
         ui.add(page, header, 0);
         divider();
 
@@ -1253,8 +1486,9 @@ public final class ChatActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         composer.setSingleLine(false);
         composer.setMaxLines(4);
-        composer.setText(selectedGroup.draft);
+        bindDraft("",selectedGroup.id,selectedGroup.draft);
         actions.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
+        if (attachments) actions.addView(attachmentButton("",selectedGroup.id));
         send = ui.button("发送", true, v -> sendGroupMessage());
         LinearLayout.LayoutParams sendSize = new LinearLayout.LayoutParams(-2, -2);
         sendSize.leftMargin = ui.dp(8);
@@ -1267,6 +1501,7 @@ public final class ChatActivity extends Activity {
 
     private void refreshGroupMessages(boolean scrollToBottom) {
         messages.removeAllViews();
+        historyControl(selectedGroup.messages,selectedGroup.historyLoaded,selectedGroup.hasOlder);
         if (selectedGroup.messages.isEmpty()) {
             TextView empty = ui.text("还没有群消息", 14, MUTED, false);
             empty.setGravity(Gravity.CENTER);
@@ -1280,6 +1515,7 @@ public final class ChatActivity extends Activity {
             bubble.setElevation(ui.dp(1));
             ui.pad(bubble, 13, 8, 13, 8);
             TextView content = ui.text(message.text, 16, INK, false);
+            content.setOnLongClickListener(v -> { messageActions(message); return true; });
             content.setMaxWidth(ui.dp(Math.max(120, Math.min(400,
                     getResources().getConfiguration().screenWidthDp - 110))));
             ui.add(bubble, content, 0);
@@ -1287,29 +1523,34 @@ public final class ChatActivity extends Activity {
             line.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
             ui.add(messages, line, 8);
         }
+        showOutbox("",selectedGroup.id);
         if (scrollToBottom) messageScroll.post(() -> messageScroll.scrollTo(0, messages.getHeight()));
     }
 
     private void renderGroupComposer() {
         boolean sending = pendingGroup == selectedGroup;
         composer.setEnabled(!sending);
-        ui.enabled(send, pending == null);
-        String message = sending ? "发送中…" : selectedGroup.error;
+        ui.enabled(send, reliableSend || pending == null);
+        String message = sending ? "发送中…" : recoveringSession ? "连接中断，消息保留在本机" : selectedGroup.error;
         feedback(chatNotice, message, !sending && !message.isEmpty());
     }
 
     private void sendGroupMessage() {
-        if (connection == null || pending != null) return;
+        if (!reliableSend && (connection == null || pending != null)) return;
         String text = value(composer);
         if (text.isEmpty() || byteLength(text) > 4096) {
             selectedGroup.error = "消息正文须为 1–4096 个 UTF-8 字节";
             renderGroupComposer();
             return;
         }
+        if (reliableSend) {
+            if (queueMessage("",selectedGroup.id,text,true)) composer.setText("");
+            return;
+        }
         try {
             JSONObject request = json("op", "group_send", "token", token, "text", text);
             request.put("group_id", selectedGroup.id);
-            connection.send(request);
+            writeRequest(request);
             selectedGroup.draft = text;
             selectedGroup.error = "";
             pendingGroup = selectedGroup;
@@ -1321,9 +1562,9 @@ public final class ChatActivity extends Activity {
         renderGroupComposer();
     }
 
-    private void completeGroupSend(long messageId) {
+    private void completeGroupSend(long messageId, long seconds) {
         if (pendingGroup == null) return;
-        pendingGroup.messages.addLast(new Message(pendingText, true, 0, messageId));
+        pendingGroup.messages.addLast(new Message(pendingText, true, seconds, messageId));
         pendingGroup.draft = "";
         pendingGroup.error = "";
         if (screen == Screen.GROUP_CHAT && selectedGroup == pendingGroup) {
@@ -1354,6 +1595,10 @@ public final class ChatActivity extends Activity {
         TextView title = preview(selected.user, 19, INK, true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         ui.add(identity, title, 0);
+        identity.setOnLongClickListener(v -> {
+            searchTimeline(selected.messages);
+            return true;
+        });
         identity.removeAllViews();
         ui.add(identity, title, 0);
         boolean online = Boolean.TRUE.equals(onlineFriends.get(selected.user));
@@ -1388,7 +1633,7 @@ public final class ChatActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         composer.setSingleLine(false);
         composer.setMaxLines(4);
-        composer.setText(selected.draft);
+        bindDraft(selected.user,0,selected.draft);
         composer.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         composer.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
@@ -1398,6 +1643,7 @@ public final class ChatActivity extends Activity {
             public void afterTextChanged(Editable text) { }
         });
         actions.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
+        if (attachments) actions.addView(attachmentButton(selected.user,0));
         send = ui.button("发送", true, v -> sendMessage());
         LinearLayout.LayoutParams sendSize = new LinearLayout.LayoutParams(-2, -2);
         sendSize.leftMargin = ui.dp(8);
@@ -1417,13 +1663,14 @@ public final class ChatActivity extends Activity {
     private void renderComposer() {
         boolean sendingHere = pendingThread == selected;
         composer.setEnabled(!sendingHere);
-        ui.enabled(send, pending == null);
-        String message = sendingHere ? "发送中…" : selected.error;
+        ui.enabled(send, reliableSend || pending == null);
+        String message = sendingHere ? "发送中…" : recoveringSession ? "连接中断，消息保留在本机" : selected.error;
         feedback(chatNotice, message, !sendingHere && !message.isEmpty());
     }
 
     private void refreshMessages(boolean scrollToBottom) {
         messages.removeAllViews();
+        historyControl(selected.messages,selected.historyLoaded,selected.hasOlder);
         if (selected.messages.isEmpty()) {
             TextView empty = ui.text("此会话暂无消息", 14, MUTED, false);
             empty.setGravity(Gravity.CENTER);
@@ -1439,9 +1686,10 @@ public final class ChatActivity extends Activity {
             TextView content = ui.text(message.text, 16, INK, false);
             int available = getResources().getConfiguration().screenWidthDp;
             content.setMaxWidth(ui.dp(Math.max(120, Math.min(400, available - 110))));
-            content.setTextIsSelectable(true);
+            content.setOnLongClickListener(v -> { messageActions(message); return true; });
             ui.add(bubble, content, 0);
-            String meta = message.outgoing ? (message.read ? "已读 · " : "已发送 · ") + time(message)
+            String meta = message.outgoing ? (message.read ? "已读 · " :
+                    message.delivered ? "已送达 · " : "已发送 · ") + time(message)
                     : time(message);
             TextView timestamp = ui.text(meta, 11, MUTED, false);
             timestamp.setGravity(message.outgoing ? Gravity.END : Gravity.START);
@@ -1455,6 +1703,7 @@ public final class ChatActivity extends Activity {
             line.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
             ui.add(messages, line, 8);
         }
+        showOutbox(selected.user,0);
         if (scrollToBottom) {
             ScrollView scroll = messageScroll;
             LinearLayout history = messages;
@@ -1464,6 +1713,89 @@ public final class ChatActivity extends Activity {
 
     private String time(Message message) {
         return android.text.format.DateFormat.getTimeFormat(this).format(message.time);
+    }
+
+    private void searchTimeline(ArrayDeque<Message> timeline) {
+        EditText input = ui.input("搜索已加载消息",InputType.TYPE_CLASS_TEXT);
+        showDialog(new AlertDialog.Builder(this).setTitle("搜索本会话").setView(input)
+                .setNegativeButton("取消",null).setPositiveButton("搜索",(dialog,which) -> {
+                    String query = value(input).trim().toLowerCase(java.util.Locale.ROOT);
+                    if (query.isEmpty()) return;
+                    ArrayList<String> matches = new ArrayList<>();
+                    for (Message message : timeline)
+                        if (message.text.toLowerCase(java.util.Locale.ROOT).contains(query))
+                            matches.add(time(message) + "  " + message.text);
+                    if (matches.isEmpty()) matches.add("已加载消息中没有匹配项");
+                    showDialog(new AlertDialog.Builder(this).setTitle("搜索结果")
+                            .setItems(matches.toArray(new String[0]),null).setPositiveButton("关闭",null).create());
+                }).create());
+    }
+
+    private void messageActions(Message message) {
+        ArrayList<String> options = new ArrayList<>();
+        if (!message.retracted) {
+            options.add("复制");
+            options.add("引用到输入框");
+            if (reliableSend && message.attachmentName == null) options.add("转发给用户");
+            if (attachments && message.attachmentName != null) options.add("保存附件");
+            if (canRetract && message.outgoing && message.id > 0) options.add("为所有人撤回");
+        }
+        if (message.id > 0) options.add("仅本机删除");
+        options.add("搜索本会话");
+        String[] actions = options.toArray(new String[0]);
+        showDialog(new AlertDialog.Builder(this).setTitle("消息操作").setItems(actions,(dialog,which) -> {
+            if ("复制".equals(actions[which])) {
+                getSystemService(android.content.ClipboardManager.class)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("消息",message.text));
+            } else if ("引用到输入框".equals(actions[which])) {
+                String quote = "> " + message.text.replace("\n","\n> ") + "\n";
+                if (byteLength(quote + value(composer)) <= 4096) {
+                    composer.getText().insert(0,quote);
+                    composer.setSelection(composer.length());
+                } else Toast.makeText(this,"引用过长，请先复制所需片段",Toast.LENGTH_SHORT).show();
+            } else if ("转发给用户".equals(actions[which])) {
+                EditText target = ui.input("接收者账号",InputType.TYPE_CLASS_TEXT);
+                showDialog(new AlertDialog.Builder(this).setTitle("转发这条消息")
+                        .setView(target).setNegativeButton("取消",null).setPositiveButton("转发",(confirm,index) -> {
+                            String peer = value(target).trim();
+                            if (USERNAME.matcher(peer).matches()) queueMessage(peer,0,message.text,false);
+                            else Toast.makeText(this,"请输入有效的接收者账号",Toast.LENGTH_SHORT).show();
+                        }).create());
+            } else if ("保存附件".equals(actions[which])) {
+                try {
+                    if (transfer != null || pending != null) {
+                        Toast.makeText(this,"请等待当前操作完成",Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    transfer = AttachmentTransfer.download(message.attachmentName,message.id,message.attachmentSize);
+                    transferNext();
+                } catch (java.io.IOException e) {
+                    Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();
+                }
+            } else if ("仅本机删除".equals(actions[which])) {
+                try {
+                    chatStore.hide(cacheScope(),message.id);
+                    hiddenMessages.add(message.id);
+                    if (screen == Screen.CHAT) selected.messages.remove(message);
+                    if (screen == Screen.GROUP_CHAT) selectedGroup.messages.remove(message);
+                    refreshActiveTimeline();
+                } catch (android.database.SQLException e) {
+                    Toast.makeText(this,"无法在本机删除消息",Toast.LENGTH_SHORT).show();
+                }
+            } else if ("为所有人撤回".equals(actions[which])) {
+                showDialog(new AlertDialog.Builder(this).setTitle("为所有人撤回这条消息？")
+                        .setNegativeButton("取消",null).setPositiveButton("撤回",(confirm,index) -> {
+                            try {
+                                JSONObject request = json("op","retract","token",token);
+                                request.put("message_id",message.id);
+                                requestSocial(Request.RETRACT,request);
+                            } catch (JSONException e) {
+                                Toast.makeText(this,"无法提交撤回",Toast.LENGTH_SHORT).show();
+                            }
+                        }).create());
+            } else if (screen == Screen.CHAT && selected != null) searchTimeline(selected.messages);
+            else if (screen == Screen.GROUP_CHAT && selectedGroup != null) searchTimeline(selectedGroup.messages);
+        }).create());
     }
 
     private void addMessage(Conversation thread, Message message) {
@@ -1492,7 +1824,8 @@ public final class ChatActivity extends Activity {
 
     private void startConnection() {
         if (connection != null) return;
-        hideKeyboard();
+        heartbeatHandler.removeCallbacks(reconnect);
+        if (!recoveringSession) hideKeyboard();
         int current = ++generation;
         connection = new ChatConnection(new ChatConnection.Listener() {
             private void update(Runnable action) {
@@ -1501,7 +1834,11 @@ public final class ChatActivity extends Activity {
 
             @Override public void connected() {
                 update(() -> {
-                    loadRemembered(current);
+                    if (reconnectSecret.isEmpty()) loadRemembered(current);
+                    else {
+                        account = reconnectAccount;
+                        sendLogin(reconnectSecret,false);
+                    }
                 });
             }
 
@@ -1510,7 +1847,7 @@ public final class ChatActivity extends Activity {
             @Override public void disconnected(String reason) { update(() -> finishSession(reason)); }
         });
         connection.connect(address, SERVER_PORT);
-        entryStatus("正在建立 TLS 连接…", false);
+        if (!recoveringSession) entryStatus("正在建立 TLS 连接…", false);
     }
 
     private void loadRemembered(int generationAtConnect) {
@@ -1570,25 +1907,40 @@ public final class ChatActivity extends Activity {
             return;
         }
         hideKeyboard();
+        if (!signingUp) {
+            reconnectAccount = account;
+            reconnectSecret = secret;
+        }
+        sendLogin(secret,signingUp);
+    }
+
+    private void sendLogin(String secret, boolean register) {
         try {
-            connection.send(json("op", signingUp ? "register" : "login", "user", account, "password", secret));
-            pending = signingUp ? Request.REGISTER : Request.LOGIN;
-            entryStatus(signingUp ? "正在注册…" : "正在登录…", false);
-        } catch (IllegalArgumentException | IllegalStateException e) {
+            JSONObject login = json("op", register ? "register" : "login", "user", account, "password", secret);
+            if (!register) login.put("capabilities", new JSONArray(java.util.Arrays.asList(
+                    "idempotent_send","account_sync","history_page","receipts","group_info","retractions","attachments")));
+            writeRequest(login);
+            pending = register ? Request.REGISTER : Request.LOGIN;
+            if (!recoveringSession) entryStatus(register ? "正在注册…" : "正在登录…", false);
+        } catch (JSONException | IllegalArgumentException | IllegalStateException e) {
             entryStatus(e.getMessage(), true);
         }
     }
 
     private void sendMessage() {
-        if (connection == null || pending != null) return;
+        if (!reliableSend && (connection == null || pending != null)) return;
         String text = value(composer);
         if (text.isEmpty() || byteLength(text) > 4096) {
             selected.error = "消息正文须为 1–4096 个 UTF-8 字节";
             renderComposer();
             return;
         }
+        if (reliableSend) {
+            if (queueMessage(selected.user,0,text,true)) composer.setText("");
+            return;
+        }
         try {
-            connection.send(json("op", "send", "token", token, "to", selected.user, "text", text));
+            writeRequest(json("op", "send", "token", token, "to", selected.user, "text", text));
             selected.draft = text;
             selected.error = "";
             pendingThread = selected;
@@ -1601,21 +1953,25 @@ public final class ChatActivity extends Activity {
     }
 
     private void sendTyping(boolean active) {
-        if (connection == null || token.isEmpty() || selected == null || pending != null) return;
+        if (connection == null || token.isEmpty() || selected == null || pending != null ||
+                passiveResponses != 0) return;
         long now = System.currentTimeMillis();
         if (active && now - lastTypingSent < 900L) return;
         try {
             JSONObject typing = json("op", "typing", "token", token, "to", selected.user);
             typing.put("active", active);
-            connection.send(typing);
+            writeRequest(typing);
+            ++passiveResponses;
             lastTypingSent = now;
         } catch (JSONException | IllegalArgumentException | IllegalStateException ignored) { }
     }
 
     private void sendReadReceipt(String user) {
-        if (connection == null || token.isEmpty() || pending != null || !USERNAME.matcher(user).matches()) return;
+        if (connection == null || token.isEmpty() || pending != null || passiveResponses != 0 ||
+                !USERNAME.matcher(user).matches()) return;
         try {
-            connection.send(json("op", "message_read", "token", token, "to", user));
+            writeRequest(json("op", "message_read", "token", token, "to", user));
+            ++passiveResponses;
         } catch (IllegalArgumentException | IllegalStateException ignored) { }
     }
 
@@ -1629,15 +1985,556 @@ public final class ChatActivity extends Activity {
 
     private GroupConversation groupThread(long id, String name) {
         GroupConversation existing = groupConversations.get(id);
-        if (existing != null) return existing;
+        if (existing != null) {
+            existing.name = name;
+            return existing;
+        }
         GroupConversation created = new GroupConversation(id, name);
         groupConversations.put(id, created);
         return created;
     }
 
+    private String cacheScope() { return endpoint() + "/" + account; }
+
+    private static void readAttachment(Message message, JSONObject frame) {
+        JSONObject asset = frame.optJSONObject("attachment");
+        if (asset == null || message.retracted) return;
+        message.attachmentName = asset.optString("name");
+        message.attachmentSize = asset.optLong("size");
+    }
+
+    private Button attachmentButton(String peer, long group) {
+        Button button = ui.button("＋",false,v -> {
+            if (transfer != null) {
+                showDialog(new AlertDialog.Builder(this).setTitle("取消附件传输？")
+                        .setNegativeButton("继续",null).setPositiveButton("取消传输",(dialog,which) -> {
+                            transfer = null;
+                            Toast.makeText(this,"已取消附件传输",Toast.LENGTH_SHORT).show();
+                        }).create());
+                return;
+            }
+            pickerPeer = peer;
+            pickerGroup = group;
+            pickerGeneration = generation;
+            android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
+            pick.setType("*/*");
+            pick.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+            startActivityForResult(pick,PICK_ATTACHMENT);
+        });
+        button.setContentDescription("发送附件或取消传输");
+        return button;
+    }
+
+    @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request,result,data);
+        if (request == SAVE_ATTACHMENT) {
+            AttachmentTransfer saved = downloadReady;
+            downloadReady = null;
+            if (result != RESULT_OK || data == null || data.getData() == null || saved == null) return;
+            android.net.Uri uri = data.getData();
+            CREDENTIAL_IO.execute(() -> {
+                try (java.io.OutputStream output = getContentResolver().openOutputStream(uri,"wt")) {
+                    if (output == null) throw new java.io.IOException("无法打开保存位置");
+                    output.write(saved.bytes);
+                    output.flush();
+                    runOnUiThread(() -> Toast.makeText(this,"附件已保存",Toast.LENGTH_SHORT).show());
+                } catch (java.io.IOException | SecurityException e) {
+                    runOnUiThread(() -> Toast.makeText(this,"无法保存附件",Toast.LENGTH_LONG).show());
+                }
+            });
+        }
+        if (request != PICK_ATTACHMENT || result != RESULT_OK || data == null || data.getData() == null ||
+                pickerGeneration != generation || !attachments) return;
+        android.net.Uri uri = data.getData();
+        final int pickedGeneration = pickerGeneration;
+        final String peer = pickerPeer;
+        final long group = pickerGroup;
+        CREDENTIAL_IO.execute(() -> {
+            try {
+                AttachmentTransfer item = AttachmentTransfer.upload(getContentResolver(),uri,peer,group);
+                runOnUiThread(() -> {
+                    if (pickedGeneration != generation || isDestroyed()) return;
+                    if (transfer != null || pending != null) {
+                        Toast.makeText(this,"请等待当前操作完成，再选择文件",Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    transfer = item;
+                    Toast.makeText(this,"正在上传 " + item.name,Toast.LENGTH_SHORT).show();
+                    transferNext();
+                });
+            } catch (java.io.IOException | SecurityException e) {
+                runOnUiThread(() -> Toast.makeText(this,"无法发送附件："
+                        + (e instanceof java.io.IOException ? e.getMessage() : "没有文件读取权限"),Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void transferNext() {
+        if (transfer == null || connection == null || pending != null || token.isEmpty()) return;
+        try {
+            writeRequest(transfer.request(token));
+            pending = Request.ASSET;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException e) {
+            transfer = null;
+            Toast.makeText(this,"附件请求未完成",Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void finishTransfer(JSONObject frame) {
+        AttachmentTransfer item = transfer;
+        if (item == null) return;
+        try {
+            item.accept(frame);
+            if (!item.complete()) {
+                transferNext();
+                return;
+            }
+            if (item.uploading()) {
+                chatStore.queue(cacheScope(),item.peer,item.group,"附件：" + item.name,false,item.assetId);
+                sendOutbox();
+                refreshActiveTimeline();
+            } else {
+                downloadReady = item;
+                android.content.Intent save = new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
+                save.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+                save.setType("application/octet-stream");
+                save.putExtra(android.content.Intent.EXTRA_TITLE,item.name);
+                startActivityForResult(save,SAVE_ATTACHMENT);
+            }
+        } catch (java.io.IOException | IllegalArgumentException | android.database.SQLException e) {
+            Toast.makeText(this,"附件传输未完成：" + e.getMessage(),Toast.LENGTH_LONG).show();
+        } finally {
+            if (pending != Request.ASSET) transfer = null;
+        }
+    }
+
+    private void bindDraft(String peer, long group, String fallback) {
+        try {
+            composer.setText(chatStore.draft(cacheScope(),peer,group));
+        } catch (android.database.SQLException e) {
+            composer.setText(fallback);
+        }
+        composer.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+            public void onTextChanged(CharSequence text, int start, int before, int count) { }
+            public void afterTextChanged(Editable text) {
+                if (account.isEmpty() || byteLength(text.toString()) > 8192) return;
+                try { chatStore.draft(cacheScope(),peer,group,text.toString()); }
+                catch (android.database.SQLException e) {
+                    feedback(chatNotice,"无法保存草稿",true);
+                }
+            }
+        });
+    }
+
+    private void showOutbox(String peer, long group) {
+        if (!reliableSend) return;
+        try {
+            for (ChatStore.Outgoing item : chatStore.queued(cacheScope(),peer,group)) {
+                TextView body = ui.text(item.text,16,INK,false);
+                body.setTextIsSelectable(true);
+                ui.add(messages,body,10);
+                if (item.failed) ui.add(messages,ui.button("未发送 · 重试",false,v -> {
+                    chatStore.retry(cacheScope(),item);
+                    sendOutbox();
+                    refreshActiveTimeline();
+                }),2);
+                else ui.add(messages,ui.text(sendingItem != null && sendingItem.id.equals(item.id)
+                        ? "发送中…" : "等待发送",12,MUTED,false),2);
+            }
+        } catch (android.database.SQLException e) {
+            ui.add(messages,ui.text("无法读取待发消息",13,MUTED,false),4);
+        }
+    }
+
+    private void writeRequest(JSONObject frame) {
+        connection.send(frame);
+        if (pending == null && passiveResponses == 0) {
+            heartbeatHandler.removeCallbacks(responseTimeout);
+            heartbeatHandler.postDelayed(responseTimeout, 15_000L);
+        }
+    }
+
+    private boolean queueMessage(String peer, long group, String text, boolean clearDraft) {
+        try {
+            // Measure the real frame before accepting the draft into the queue.
+            JSONObject request = outgoingFrame(new ChatStore.Outgoing(
+                    "00000000-0000-0000-0000-000000000000",peer,group,text));
+            if (byteLength(request.toString()) + 1 > 8192) {
+                Toast.makeText(this,"请求超过 8 KiB",Toast.LENGTH_LONG).show();
+                return false;
+            }
+            chatStore.queue(cacheScope(),peer,group,text,clearDraft);
+        } catch (JSONException | android.database.SQLException e) {
+            Toast.makeText(this,"无法在本机保存待发消息",Toast.LENGTH_LONG).show();
+            return false;
+        }
+        sendOutbox();
+        refreshActiveTimeline();
+        return true;
+    }
+
+    private JSONObject outgoingFrame(ChatStore.Outgoing item) throws JSONException {
+        JSONObject request = json("op",item.group > 0 ? "group_send" : "send",
+                "token",token.isEmpty() ? "0000000000000000000000000000000000000000000000000000000000000000" : token,
+                "text",item.text,"client_msg_id",item.id);
+        if (item.group > 0) request.put("group_id",item.group);
+        else request.put("to",item.peer);
+        if (!item.asset.isEmpty()) request.put("asset_id",item.asset);
+        return request;
+    }
+
+    private boolean sendOutbox() {
+        if (!reliableSend || connection == null || token.isEmpty() || pending != null) return false;
+        try {
+            ChatStore.Outgoing item = chatStore.next(cacheScope());
+            if (item == null) return false;
+            writeRequest(outgoingFrame(item));
+            sendingItem = item;
+            pending = Request.OUTBOX_SEND;
+            return true;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException | android.database.SQLException e) {
+            Toast.makeText(this,"待发消息尚未提交",Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+
+    private void finishOutbox(JSONObject frame) throws JSONException {
+        ChatStore.Outgoing item = sendingItem;
+        sendingItem = null;
+        if (item == null) return;
+        String status = frame.optString("status");
+        long id = frame.optLong("message_id");
+        if (id > 0 && ("queued".equals(status) || "offline".equals(status))) {
+            JSONObject event = json("event",item.group > 0 ? "group_message" : "message",
+                    "from",account,"to",item.peer,"text",item.text,"client_msg_id",item.id);
+            event.put("id",id);
+            event.put("group_id",item.group);
+            event.put("time",frame.optLong("time"));
+            if (frame.has("attachment")) event.put("attachment",frame.getJSONObject("attachment"));
+            chatStore.event(cacheScope(),event);
+            applyMessageEvent(event,false);
+        } else if ("busy".equals(status) || "unavailable".equals(status) || "unauthorized".equals(status)) {
+            Toast.makeText(this,"消息保留在待发箱：" + statusText(status),Toast.LENGTH_SHORT).show();
+            return; // The next heartbeat or login can retry.
+        } else {
+            chatStore.failed(cacheScope(),item);
+            Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+            refreshActiveTimeline();
+        }
+        heartbeatHandler.post(this::sendOutbox);
+    }
+
+    private void requestSync() {
+        if (!accountSync || connection == null || token.isEmpty() || pending != null) return;
+        try {
+            JSONObject request = json("op","sync","token",token);
+            request.put("after_cursor",chatStore.cursor(cacheScope()));
+            writeRequest(request);
+            pending = Request.SYNC;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException | android.database.SQLException e) {
+            Toast.makeText(this,"暂时无法同步消息",Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestRoomRefresh() {
+        if (connection == null || token.isEmpty()) return;
+        if (pending != null) {
+            roomsDirty = true;
+            return;
+        }
+        roomsDirty = false;
+        requestSocial(Request.SYNC_ROOMS,json("op","groups","token",token));
+    }
+
+    private void openNotificationSettings() {
+        ensureChatChannel();
+        if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean("asked_notifications",false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("asked_notifications",true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},43);
+            return;
+        }
+        android.content.Intent settings = new android.content.Intent(Build.VERSION.SDK_INT >= 26
+                ? android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                : android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        if (Build.VERSION.SDK_INT >= 26) settings.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
+        else settings.setData(android.net.Uri.parse("package:" + getPackageName()));
+        startActivity(settings);
+    }
+
+    private void ensureChatChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(android.app.NotificationManager.class).createNotificationChannel(
+                    new android.app.NotificationChannel(CHAT_CHANNEL,"聊天消息",android.app.NotificationManager.IMPORTANCE_DEFAULT));
+        }
+    }
+
+    private void notifyLive(JSONObject event) {
+        String from = event.optString("from");
+        long room = event.optLong("group_id");
+        if (foreground || account.equals(from) || !USERNAME.matcher(from).matches() ||
+                (room > 0 && !rooms.contains(room))) return;
+        android.app.NotificationManager manager = getSystemService(android.app.NotificationManager.class);
+        if (!manager.areNotificationsEnabled()) return;
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        ensureChatChannel();
+        android.content.Intent intent = new android.content.Intent(this,ChatActivity.class)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("notice_account",account).putExtra("notice_peer",from).putExtra("notice_room",room);
+        int tag = (account + "/" + ChatStore.conversation(from,room)).hashCode();
+        android.app.PendingIntent action = android.app.PendingIntent.getActivity(this,tag,intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+        android.app.Notification.Builder notice;
+        if (Build.VERSION.SDK_INT >= 26) notice = new android.app.Notification.Builder(this,CHAT_CHANNEL);
+        else notice = new android.app.Notification.Builder(this);
+        manager.notify(tag,notice.setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("ChatOnline").setContentText(room > 0 ? "聊天室有新消息" : "收到新私信")
+                .setContentIntent(action).setAutoCancel(true).build());
+    }
+
+    private void openNotification() {
+        android.content.Intent intent = getIntent();
+        if (token.isEmpty() || !account.equals(intent.getStringExtra("notice_account"))) return;
+        String peer = intent.getStringExtra("notice_peer");
+        long room = intent.getLongExtra("notice_room",0);
+        if (room > 0) {
+            if (!rooms.contains(room)) return;
+            openGroup(room,groupThread(room).name);
+        } else if (peer != null && USERNAME.matcher(peer).matches()) openChat(thread(peer));
+        intent.removeExtra("notice_account");
+    }
+
+    @Override protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        openNotification();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        openNotification();
+        if (accountSync) requestRoomRefresh();
+    }
+
+    @Override protected void onStop() {
+        foreground = false;
+        super.onStop();
+    }
+
+    private void sendVisibleReceipt() {
+        if (!receipts || pending != null || passiveResponses != 0 || connection == null) return;
+        boolean reading = screen == Screen.CHAT && selected != null && hasWindowFocus() &&
+                !messageScroll.canScrollVertically(1) &&
+                selected.syncThrough > Math.max(selected.receiptRequested,selected.localReadThrough);
+        if (reading) {
+            reportReceipt(selected,true);
+            return;
+        }
+        for (Conversation thread : conversations.values()) {
+            if (!thread.user.equals(account) && thread.syncThrough > thread.receivedRequested) {
+                reportReceipt(thread,false);
+                break;
+            }
+        }
+    }
+
+    private void reportReceipt(Conversation thread, boolean read) {
+        long mark = thread.syncThrough;
+        try {
+            JSONObject request = json("op","receipt","token",token,"peer",thread.user,"kind",read ? "read" : "recv");
+            request.put("through_id",mark);
+            writeRequest(request);
+            ++passiveResponses;
+            thread.receivedRequested = mark;
+            if (read) thread.receiptRequested = mark;
+        } catch (JSONException | IllegalArgumentException | IllegalStateException ignored) { }
+    }
+
+    private static void updateReceiptLabels(Conversation thread) {
+        for (Message message : thread.messages) {
+            if (message.outgoing && message.id > 0) {
+                message.read = message.id <= thread.readThrough;
+                message.delivered = message.id <= thread.deliveredThrough;
+            }
+        }
+    }
+
+    private void finishSync(JSONObject response) throws JSONException {
+        JSONArray events = response.optJSONArray("events");
+        if (!"ok".equals(response.optString("status")) || events == null) return;
+        long previous = chatStore.cursor(cacheScope());
+        long cursor = response.getLong("next_cursor");
+        boolean more = response.optBoolean("has_more");
+        if (cursor < previous || (more && cursor == previous))
+            throw new JSONException("Invalid sync cursor");
+        chatStore.page(cacheScope(),events,cursor);
+        for (int i = 0; i < events.length(); ++i) {
+            JSONObject event = events.getJSONObject(i);
+            applyMessageEvent(event,true);
+            recordSyncedIncoming(event);
+        }
+        refreshActiveTimeline();
+        heartbeatHandler.post(more ? this::requestSync : () -> {
+            if (!sendOutbox()) sendVisibleReceipt();
+        });
+    }
+
+    private void recordSyncedIncoming(JSONObject event) {
+        if ("message".equals(event.optString("event")) && event.optLong("group_id") == 0) {
+            String from = event.optString("from");
+            if (!account.equals(from) && USERNAME.matcher(from).matches()) {
+                Conversation thread = thread(from);
+                thread.syncThrough = Math.max(thread.syncThrough,event.optLong("id"));
+            }
+        }
+    }
+
+    private void requestReceipts(String after) {
+        requestSocial(Request.RECEIPTS_STATE,json("op","receipts_state","token",token,"after_peer",after));
+    }
+
+    private void receiveReceiptState(JSONObject frame) {
+        JSONArray states = frame.optJSONArray("states");
+        String last = "";
+        for (int i = 0; states != null && i < states.length(); ++i) {
+            JSONObject state = states.optJSONObject(i);
+            if (state == null) continue;
+            String peer = state.optString("peer");
+            if (!USERNAME.matcher(peer).matches()) continue;
+            last = peer;
+            Conversation thread = thread(peer);
+            thread.deliveredThrough = Math.max(thread.deliveredThrough,state.optLong("received"));
+            thread.readThrough = Math.max(thread.readThrough,state.optLong("read"));
+            applyLocalRead(thread,state.optLong("local_read"));
+            updateReceiptLabels(thread);
+        }
+        if (frame.optBoolean("has_more") && !last.isEmpty()) requestReceipts(last);
+        else {
+            refreshActiveTimeline();
+            requestSync();
+        }
+    }
+
+    private static void applyLocalRead(Conversation thread, long mark) {
+        if (mark <= thread.localReadThrough) return;
+        thread.localReadThrough = mark;
+        thread.unread = (int)thread.messages.stream().filter(message ->
+                !message.outgoing && !message.retracted && message.id > mark).count();
+    }
+
+    private void applyMessageEvent(JSONObject frame, boolean countUnread) {
+        String from = frame.optString("from");
+        boolean outgoing = account.equals(from);
+        long groupId = frame.optLong("group_id");
+        boolean marker = "retracted".equals(frame.optString("event"));
+        boolean retracted = marker || frame.optBoolean("retracted");
+        long id = marker ? frame.optLong("target_id") : frame.optLong("id");
+        if (hiddenMessages.contains(id)) return;
+        String text = retracted ? "消息已撤回" : frame.optString("text");
+        long seconds = frame.optLong("time");
+        if (groupId > 0) {
+            if (accountSync && (!rooms.contains(groupId) || id <= roomStarts.getOrDefault(groupId,0L))) return;
+            GroupConversation group = groupThread(groupId);
+            if (updateExisting(group.messages,id,retracted)) return;
+            Message message = new Message(outgoing || retracted ? text : from + "：" + text,outgoing,seconds,id);
+            message.retracted = retracted;
+            readAttachment(message,frame);
+            appendInOrder(group.messages,message);
+            if (!retracted && !outgoing && countUnread && (screen != Screen.GROUP_CHAT || selectedGroup != group))
+                group.unread = Math.min(100,group.unread + 1);
+        } else {
+            String peer = outgoing ? frame.optString("to",from) : from;
+            if (!USERNAME.matcher(peer).matches()) return;
+            Conversation thread = thread(peer);
+            if (updateExisting(thread.messages,id,retracted)) return;
+            if (!retracted && countUnread && !outgoing && id > thread.localReadThrough &&
+                    (screen != Screen.CHAT || selected != thread))
+                thread.unread = Math.min(100,thread.unread + 1);
+            Message message = new Message(text,outgoing,seconds,id);
+            message.retracted = retracted;
+            readAttachment(message,frame);
+            message.read = outgoing && id > 0 && id <= thread.readThrough;
+            message.delivered = outgoing && id > 0 && id <= thread.deliveredThrough;
+            appendInOrder(thread.messages,message);
+            conversations.remove(thread.user);
+            conversations.put(thread.user,thread);
+        }
+    }
+
+    private static boolean updateExisting(ArrayDeque<Message> timeline, long id, boolean retracted) {
+        if (id <= 0) return false;
+        for (Message message : timeline) {
+            if (message.id != id) continue;
+            if (retracted) {
+                message.text = "消息已撤回";
+                message.retracted = true;
+                message.attachmentName = null;
+                message.attachmentSize = 0;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void appendInOrder(ArrayDeque<Message> timeline, Message message) {
+        if (timeline.isEmpty() || message.id <= 0 || timeline.peekLast().id < message.id) {
+            timeline.addLast(message);
+        } else {
+            ArrayDeque<Message> incoming = new ArrayDeque<>();
+            incoming.addLast(message);
+            mergeHistory(timeline,incoming);
+        }
+        while (timeline.size() > MAX_MESSAGES) timeline.removeFirst();
+    }
+
+    private void refreshActiveTimeline() {
+        if (screen == Screen.INBOX) refreshInbox();
+        if (screen == Screen.CHAT && selected != null) {
+            refreshMessages(false);
+            renderComposer();
+        }
+        if (screen == Screen.GROUP_CHAT && selectedGroup != null) {
+            refreshGroupMessages(false);
+            renderGroupComposer();
+        }
+    }
+
     private void receive(JSONObject frame) {
         if (frame.has("event")) {
             String from = frame.optString("from");
+            if (receipts && "receipt".equals(frame.optString("event"))) {
+                boolean own = account.equals(from);
+                Conversation thread = conversations.get(own ? frame.optString("to") : from);
+                if (thread != null) {
+                    if (own) applyLocalRead(thread,frame.optLong("read"));
+                    else {
+                        thread.readThrough = Math.max(thread.readThrough,frame.optLong("read"));
+                        thread.deliveredThrough = Math.max(thread.deliveredThrough,frame.optLong("received"));
+                        updateReceiptLabels(thread);
+                    }
+                    refreshActiveTimeline();
+                }
+                return;
+            }
+            if (accountSync && "groups_changed".equals(frame.optString("event"))) {
+                long id = frame.optLong("group_id");
+                if (id > 0 && !frame.optBoolean("member")) {
+                    rooms.remove(id);
+                    groupConversations.remove(id);
+                    if (selectedGroup != null && selectedGroup.id == id) {
+                        selectedGroup = null;
+                        show(Screen.DISCOVER);
+                    }
+                    refreshActiveTimeline();
+                }
+                requestRoomRefresh();
+                return;
+            }
             if (!token.isEmpty() && "typing".equals(frame.optString("event"))
                     && screen == Screen.CHAT && selected != null && selected.user.equals(from)) {
                 boolean active = frame.optBoolean("active", true);
@@ -1647,22 +2544,31 @@ public final class ChatActivity extends Activity {
                 return;
             }
             if (!token.isEmpty() && "message_read".equals(frame.optString("event"))) {
-                Conversation thread = conversations.get(from);
-                if (thread != null) {
-                    for (Message message : thread.messages) if (message.outgoing) message.read = true;
-                    if (screen == Screen.CHAT && selected == thread) refreshMessages(false);
-                    else if (screen == Screen.INBOX) refreshInbox();
-                }
+                // Legacy notifications do not identify any specific message.
                 return;
             }
             if (!token.isEmpty() && "friend_request".equals(frame.optString("event"))) {
                 Toast.makeText(this, from + " 发来了好友请求", Toast.LENGTH_LONG).show();
                 return;
             }
+            if (accountSync && ("message".equals(frame.optString("event")) ||
+                    "group_message".equals(frame.optString("event")) ||
+                    "retracted".equals(frame.optString("event")))) {
+                try {
+                    chatStore.event(cacheScope(),frame);
+                    applyMessageEvent(frame,true);
+                    refreshActiveTimeline();
+                    if (!"retracted".equals(frame.optString("event"))) notifyLive(frame);
+                } catch (JSONException | android.database.SQLException e) {
+                    Toast.makeText(this,"本机保存失败，将在同步时再试",Toast.LENGTH_SHORT).show();
+                }
+                return;
+            }
             if (!token.isEmpty() && "group_message".equals(frame.optString("event"))) {
                 long groupId = frame.optLong("group_id");
                 GroupConversation group = groupThread(groupId);
-                group.messages.addLast(new Message(from + "：" + frame.optString("text"), false));
+                group.messages.addLast(new Message(from + "：" + frame.optString("text"), false,
+                        frame.optLong("time"), frame.optLong("id")));
                 if (screen == Screen.GROUP_CHAT && selectedGroup == group) {
                     refreshGroupMessages(true);
                 } else {
@@ -1674,13 +2580,22 @@ public final class ChatActivity extends Activity {
             if (!token.isEmpty() && "message".equals(frame.optString("event")) && USERNAME.matcher(from).matches()) {
                 Conversation thread = thread(from);
                 if (selected != thread) thread.unread = Math.min(100, thread.unread + 1);
-                addMessage(thread, new Message(frame.optString("text"), false, 0,
+                addMessage(thread, new Message(frame.optString("text"), false, frame.optLong("time"),
                         frame.optLong("id")));
                 if (screen == Screen.CHAT && selected == thread) sendReadReceipt(from);
             }
             return;
         }
 
+        if (passiveResponses > 0) {
+            --passiveResponses;
+            if (pending == null) {
+                heartbeatHandler.removeCallbacks(responseTimeout);
+                heartbeatHandler.post(this::sendVisibleReceipt);
+            }
+            return;
+        }
+        heartbeatHandler.removeCallbacks(responseTimeout);
         Request request = pending;
         pending = null;
         if (request == null) return;
@@ -1701,19 +2616,69 @@ public final class ChatActivity extends Activity {
             case LOGIN:
                 String sessionToken = frame.optString("token");
                 if ("ok".equals(status) && !sessionToken.isEmpty()) {
+                    boolean resumed = recoveringSession;
+                    recoveringSession = false;
                     token = sessionToken;
+                    JSONArray capabilities = frame.optJSONArray("capabilities");
+                    reliableSend = supports(capabilities,"idempotent_send");
+                    accountSync = supports(capabilities,"account_sync");
+                    receipts = supports(capabilities,"receipts");
+                    historyPaging = supports(capabilities,"history_page");
+                    roomDetails = supports(capabilities,"group_info");
+                    canRetract = supports(capabilities,"retractions");
+                    attachments = supports(capabilities,"attachments");
+                    try { hiddenMessages = chatStore.hidden(cacheScope()); }
+                    catch (android.database.SQLException e) { hiddenMessages.clear(); }
+                    boolean manual = screen == Screen.AUTH;
+                    reconnectAttempt = 0;
                     startHeartbeat();
-                    rememberAccount = rememberPassword.isChecked();
-                    if (rememberAccount) saveRemembered(value(password), false);
+                    if (manual) {
+                        rememberAccount = rememberPassword.isChecked();
+                        if (rememberAccount) saveRemembered(value(password), false);
+                    }
                     remembered = null;
-                    password.setText("");
-                    show(Screen.INBOX);
-                } else entryStatus(statusText(status), true);
+                    if (password != null) password.setText("");
+                    if (!resumed) show(Screen.INBOX);
+                    else refreshActiveTimeline();
+                    if (accountSync) {
+                        restoreCache = !resumed;
+                        requestRoomRefresh();
+                    } else {
+                        requestRoomRefresh();
+                        heartbeatHandler.post(this::sendOutbox);
+                    }
+                } else {
+                    reconnectSecret = "";
+                    reconnectAccount = "";
+                    if (recoveringSession) {
+                        recoveringSession = false;
+                        connection.abort(statusText(status));
+                    } else {
+                        if (screen != Screen.AUTH) loadRemembered(generation);
+                        entryStatus(statusText(status), true);
+                    }
+                }
                 break;
             case SEND:
                 completeSend(frame);
                 break;
+            case SYNC:
+            case OUTBOX_SEND:
+                try {
+                    if (request == Request.SYNC) finishSync(frame);
+                    else finishOutbox(frame);
+                } catch (JSONException | android.database.SQLException e) {
+                    Toast.makeText(this,"未能保存同步或发送结果",Toast.LENGTH_SHORT).show();
+                }
+                break;
+            case ASSET:
+                finishTransfer(frame);
+                break;
+            case RECEIPTS_STATE:
+                receiveReceiptState(frame);
+                break;
             case CHANGE_PASSWORD:
+                if ("ok".equals(status)) reconnectSecret = "";
                 if (passwordChange != null) passwordChange.complete(status);
                 break;
             case PING:
@@ -1723,6 +2688,8 @@ public final class ChatActivity extends Activity {
             case FRIEND_ADD:
             case FRIEND_REQUEST:
             case FRIEND_REQUESTS:
+            case OPEN_REQUESTS:
+            case SYNC_ROOMS:
             case FRIEND_ACCEPT:
             case FRIEND_REJECT:
             case FRIEND_REMOVE:
@@ -1733,11 +2700,15 @@ public final class ChatActivity extends Activity {
             case GROUP_REMOVE:
             case GROUPS:
             case GROUP_SEND:
+            case GROUP_INFO:
+            case GROUP_RENAME:
+            case RETRACT:
             case HISTORY_CHAT:
             case HISTORY_GROUP:
                 completeSocial(request, frame);
                 break;
         }
+        if (roomsDirty && pending == null) requestRoomRefresh();
     }
 
     private void completeSend(JSONObject frame) {
@@ -1750,7 +2721,7 @@ public final class ChatActivity extends Activity {
         if ("queued".equals(status)) {
             thread.draft = "";
             if (screen == Screen.CHAT && selected == thread) composer.setText("");
-            addMessage(thread, new Message(text, true, 0, messageId));
+            addMessage(thread, new Message(text, true, frame.optLong("time"), messageId));
         } else {
             thread.error = statusText(status);
         }
@@ -1778,11 +2749,49 @@ public final class ChatActivity extends Activity {
     private void finishSession(String reason) {
         ++generation;
         heartbeatHandler.removeCallbacks(heartbeat);
+        heartbeatHandler.removeCallbacks(responseTimeout);
+        heartbeatHandler.removeCallbacks(reconnect);
         boolean changeUnconfirmed = pending == Request.CHANGE_PASSWORD;
+        boolean retry = !reconnectSecret.isEmpty() && !changeUnconfirmed && !"已断开".equals(reason)
+                && !reason.contains("TLS") && reconnectAttempt < 6;
+        if (retry && (recoveringSession || (!token.isEmpty() && reliableSend))) {
+            connection = null;
+            pending = null;
+            pendingThread = null;
+            pendingGroup = null;
+            passiveResponses = 0;
+            historyThread = null;
+            historyGroup = null;
+            sendingItem = null;
+            transfer = null;
+            token = "";
+            recoveringSession = true;
+            refreshActiveTimeline();
+            scheduleReconnect();
+            return;
+        }
+        recoveringSession = false;
         if (activeDialog != null) activeDialog.dismiss();
         hideKeyboard();
         connection = null;
         pending = null;
+        passiveResponses = 0;
+        historyThread = null;
+        historyGroup = null;
+        pendingGroup = null;
+        accountSync = false;
+        reliableSend = false;
+        historyPaging = false;
+        receipts = false;
+        roomDetails = false;
+        canRetract = false;
+        attachments = false;
+        transfer = null;
+        downloadReady = null;
+        hiddenMessages.clear();
+        roomsDirty = false;
+        restoreCache = false;
+        sendingItem = null;
         pendingThread = null;
         pendingText = "";
         token = "";
@@ -1795,10 +2804,24 @@ public final class ChatActivity extends Activity {
         conversations.clear();
         groupConversations.clear();
         onlineFriends.clear();
+        rooms.clear();
+        roomStarts.clear();
+        contacts.clear();
         contactsLoaded = false;
         entryMessage = changeUnconfirmed ? reason + "，无法确认密码是否已修改" : reason;
         entryError = !"已断开".equals(reason);
         show(Screen.CONNECT);
+        if (retry) {
+            scheduleReconnect();
+        } else {
+            reconnectSecret = "";
+            reconnectAccount = "";
+        }
+    }
+
+    private void scheduleReconnect() {
+        long delay = (1L << reconnectAttempt++) * 1000L;
+        heartbeatHandler.postDelayed(reconnect,delay + new java.util.Random().nextInt(450));
     }
 
     private void returnToInbox() {
@@ -1842,6 +2865,13 @@ public final class ChatActivity extends Activity {
         return bytes >= 12 && bytes <= 128;
     }
 
+    private static boolean supports(JSONArray capabilities, String name) {
+        if (capabilities == null) return false;
+        for (int i = 0; i < capabilities.length(); ++i)
+            if (name.equals(capabilities.optString(i))) return true;
+        return false;
+    }
+
     private static JSONObject json(String... pairs) {
         JSONObject request = new JSONObject();
         try {
@@ -1866,6 +2896,8 @@ public final class ChatActivity extends Activity {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
         if (connection != null) connection.close();
+        heartbeatHandler.removeCallbacksAndMessages(null);
+        chatStore.close();
         super.onDestroy();
     }
 }
