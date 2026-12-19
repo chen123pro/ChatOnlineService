@@ -33,13 +33,23 @@ public:
     SocialResult add_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     SocialResult remove_group_member(std::int64_t id, const std::string& owner, const std::string& member);
     std::vector<std::string> groups(const std::string& user);
+    std::vector<GroupBoundary> room_boundaries(const std::string& user);
     std::vector<std::string> group_members(std::int64_t id);
-    std::int64_t store_chat_message(const std::string& sender, const std::string& recipient,
-                                    std::int64_t group_id, const std::string& text);
+    GroupInfo group_info(std::int64_t id, const std::string& user, const std::string& after);
+    SocialResult rename_group(std::int64_t id, const std::string& owner, const std::string& name);
+    SendResult send_chat(Session& source, const std::string& sender, const std::string& recipient,
+                         std::int64_t group_id, const std::string& text, const std::string& client_msg_id,
+                         const std::string& asset_id);
+    AssetWrite upload(const std::string& user,const std::string& id,const std::string& name,
+                      std::int64_t size,std::int64_t offset,const std::string& bytes);
+    AssetRead download(const std::string& user,std::int64_t message_id,std::int64_t offset);
     std::vector<ChatMessage> chat_history(const std::string& user, const std::string& peer,
-                                          std::int64_t group_id);
-    void store_message(const std::string& recipient, const std::string& sender,
-                       std::int64_t group_id, const std::string& text);
+                                          std::int64_t group_id, unsigned limit, std::int64_t before);
+    std::vector<ChatMessage> sync(const std::string& user, std::int64_t after, unsigned limit);
+    Receipt receipt(const std::string& user, const std::string& peer);
+    std::vector<ReceiptSnapshot> receipts(const std::string& user, const std::string& after);
+    bool update_receipt(const std::string& user, const std::string& peer, std::int64_t id, bool read);
+    std::int64_t retract(const std::string& user, std::int64_t id);
     void deliver_pending(std::shared_ptr<Session> session, const std::string& user);
 private:
     struct AuthWork {

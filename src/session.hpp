@@ -32,5 +32,14 @@ private:
     std::string peer_, user_, token_, input_;
     std::deque<std::string> output_;
     std::size_t queued_bytes_ = 0;
+    Json request_id_;
+    bool echo_rid_ = false;
+    bool reliable_send_ = false;
+    bool history_page_ = false;
+    bool account_sync_ = false;
+    bool receipts_ = false;
+    bool group_info_ = false;
+    bool retractions_ = false;
+    bool attachments_ = false;
     bool closed_ = false;
 };
