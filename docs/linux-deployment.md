@@ -43,8 +43,15 @@ journalctl -u chat-online -o cat --since '1 hour ago' | jq -Rc 'fromjson? | sele
 
 前台运行写 stderr；systemd 部署将级别映射到 journal 的 priority。日志的持久化、轮转、压缩和磁盘上限由 journald 管理，不由应用重复写文件；按主机保留策略配置 `Storage=persistent`、`SystemMaxUse` 和 `MaxRetentionSec`，用 `journalctl --disk-usage` 检查占用。journal 自身的限流可能丢弃高频日志，不应把 debug 路由记录当作可靠送达凭据。
 
-若未出现 `server_ready`，先看 `server_failed.reason`，核对网卡、端口占用、证书/私钥和数据库目录权限。若手机无法登录，先检查网络和证书链，再按 `conn` 关联 `login`、`authorization_denied`、`disconnected`。账户备份应使用 SQLite 在线备份或停服备份；消息、在线状态和会话 token 都不持久化。
+若未出现 `server_ready`，先看 `server_failed.reason`，核对网卡、端口占用、证书/私钥和数据库目录权限。若手机无法登录，先检查网络和证书链，再按 `conn` 关联 `login`、`authorization_denied`、`disconnected`。账户库应使用 SQLite 在线备份或停服备份；其中包含账号、社交关系、聊天历史和待取消息，备份应按敏感数据保护。在线状态和会话 token 不持久化。
 
 ## 目标机验收
 
-先运行 CTest，再用两台设备双向私聊、第三个登录账号验证隔离，断开一端后确认另一端收到离线结果。重启服务，确认原账号可以重新登录、旧 token 无效、journal 中可以找到本次启停记录。真实网络、移动设备信任链、日志保留和目标负载仍须在部署环境实测。
+先运行 [CI 验证流程](../.github/workflows/verify.yml)中的 Linux 和 Android 检查。再用两台真机双向私聊、第三个独立账号验证隔离；验证两台设备同账号登录、收件人全部断线后的补拉、移出群后的访问、撤回和附件。重启服务，确认原账号可重登、旧 token 无效、journal 能找到本次启停记录。记录 APK、构建提交、系统版本和未覆盖项。
+
+### 备份、恢复与升级
+
+1. 安装 SQLite 命令行工具，通过其在线 `.backup` 功能备份服务所用的账户数据库；备份应包括聊天、附件、发送意图、撤回与回执表。保留原文件权限和只允许服务账号读取的备份目录。
+2. 对备份运行 `PRAGMA integrity_check;`；在独立实例、独立端口和新路径加载备份，确认已有账号、好友、群组、历史、撤回和附件仍可读取。不要拿正在写入的线上库做恢复演练。
+3. 升级时服务启动会创建缺失表及待取历史引用列。先备份，再部署服务端，最后升级 Android；旧客户端可以继续使用未扩展的 v1。版本回退前停写并保留新数据库副本，不能用旧备份覆盖更新期间的新消息。已使用附件或撤回后，优先前滚修复；旧版不能完整解释这些数据。
+4. 发布时使用单独的 Android 发布签名。调试 APK 用于联调；证书与签名密钥不进入 Git。目标负载下记录空闲连接、私聊、群扇出、附件与集中重连的响应延迟和错误率，避免把配置连接数当作容量承诺。

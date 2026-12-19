@@ -1,0 +1,431 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<div id="co-design" class="viz-dotted-background" lang="zh-CN">
+  <div class="co-phone" aria-label="ChatOnline Android 客户端">
+    <div class="co-system" aria-hidden="true">
+      <b>9:41</b>
+      <svg viewBox="0 0 59 15" width="59" height="15" fill="currentColor">
+        <path d="M1 13 14 1v12Z M20 5q8-7 16 0l-8 9Z"/>
+        <rect x="40" y="3" width="16" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M42 5h11v6H42zM57 6h2v4h-2z"/>
+      </svg>
+    </div>
+    <div id="co-app"></div>
+    <div class="co-gesture" aria-hidden="true"></div>
+  </div>
+  <div class="co-scenario" role="group" aria-label="模拟网络">
+    <button data-net="up" aria-pressed="true">在线</button>
+    <button data-net="down" aria-pressed="false">断网</button>
+    <button data-net="timeout" aria-pressed="false">下次超时</button>
+  </div>
+  <div class="co-sr" id="co-live" aria-live="polite"></div>
+</div>
+<style>
+#co-design {
+  color-scheme: light dark;
+  --fg:light-dark(#172b23,#ebf4ee); --sub:light-dark(#53665c,#afc1b5);
+  --sheet:light-dark(#fff,#18251f); --paper:light-dark(#f5f7f2,#111c17);
+  --quiet:light-dark(#eff4ef,#24362e); --line:light-dark(#e4ebe4,#314239);
+  --brand:light-dark(#173f33,#daf5a9); --reverse:light-dark(#fff,#173f33);
+  --accent:light-dark(#246a54,#aae5c5); --active:light-dark(#daf5a9,#466637);
+  --mine:light-dark(#e5f1dd,#294733); --bad:light-dark(#922f36,#ffb0b6);
+  --warning:light-dark(#fff2dc,#422e19); --warntext:light-dark(#81501c,#ffdaa5);
+  --avatar:48px; --round:17px; --rhythm:76px;
+  position:relative; display:grid; justify-items:center; gap:13px; padding:12px 0;
+  font:14px/1.45 Roboto,"Microsoft YaHei","PingFang SC",system-ui,sans-serif; color:var(--fg);
+}
+#co-design * { box-sizing:border-box; }
+#co-design :is(button,input,textarea) {font:inherit;color:inherit;border:0;background:none;margin:0;min-width:0;}
+#co-design button {padding:0;display:flex;align-items:center;justify-content:center;gap:7px;min-height:44px;user-select:none;}
+#co-design button:active:not(:disabled){opacity:.66}
+#co-design button:disabled{opacity:.5}
+#co-design .co-phone {
+  width:min(100%,390px); border:1px solid var(--line);background:var(--sheet); border-radius:32px;
+  box-shadow:0 10px 34px #15342915,0 1px 4px #15342912;overflow:hidden;
+}
+#co-design .co-system {display:flex;align-items:center;justify-content:space-between;padding:9px 25px 2px;font-size:13px;}
+#co-design .co-gesture{width:105px;height:4px;border-radius:8px;background:var(--fg);margin:7px auto 8px}
+#co-design #co-app{display:flex;flex-direction:column;height:634px;position:relative;isolation:isolate}
+#co-design .co-head{display:flex;align-items:center;gap:6px;min-height:62px;padding:5px 12px 5px 18px}
+#co-design .co-head.inset{padding-left:4px;border-bottom:1px solid var(--line)}
+#co-design .co-head h2{margin:0;font-size:24px;font-weight:700;line-height:1.35;letter-spacing:.01em;color:var(--fg)}
+#co-design .inset h2{font-size:18px}
+#co-design .co-identity{flex:1;min-width:0}
+#co-design .co-head small{display:block;color:var(--sub);font-size:12px;line-height:18px}
+#co-design .co-icon{width:22px;height:22px;flex:none}
+#co-design .co-tool{flex:none;width:44px;border-radius:16px}
+#co-design .co-cta{background:var(--brand);color:var(--reverse);font-weight:600;border-radius:15px;padding:0 16px;flex:none}
+#co-design .co-cta.co-tool{padding:0}
+#co-design .co-list{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#co-design .co-search{display:flex;align-items:center;gap:8px;border-radius:15px;background:var(--quiet);margin:2px 16px 8px;padding:0 13px;color:var(--sub);min-height:44px}
+#co-design .co-search input{padding:0;flex:1;color:var(--fg);font-size:15px;height:38px}
+#co-design .co-search .co-icon{width:19px;height:19px}
+#co-design :is(input,textarea)::placeholder{color:var(--sub);opacity:1}
+#co-design .co-person{width:100%;text-align:left;gap:13px;padding:0 16px;min-height:var(--rhythm);position:relative}
+#co-design .co-person:after{content:"";position:absolute;bottom:0;left:calc(var(--avatar) + 29px);right:16px;height:1px;background:var(--line)}
+#co-design .co-person:last-child:after{display:none}
+#co-design .co-avatar{display:inline-flex;flex:none;position:relative;vertical-align:middle;width:var(--avatar);height:var(--avatar);align-items:center;justify-content:center;border-radius:50%;background:var(--quiet);color:var(--brand);font-size:19px;font-weight:600}
+#co-design .co-avatar>svg{width:100%;height:100%;border-radius:inherit}
+#co-design .co-avatar.room{border-radius:var(--round)}
+#co-design .co-avatar.small{width:35px;height:35px;border-radius:13px}
+#co-design .co-avatar.big{width:74px;height:74px;border-radius:25px}
+#co-design .co-dot{position:absolute;bottom:0;right:0;width:13px;height:13px;border:2px solid var(--sheet);border-radius:50%;background:light-dark(#379569,#8cdda0)}
+#co-design .co-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+#co-design .co-name{display:flex;gap:5px;align-items:center;font-weight:600;font-size:16px;line-height:1.45}
+#co-design .co-name .co-icon{width:16px;height:16px;color:var(--sub)}
+#co-design .co-cut{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#co-design .co-meta{color:var(--sub);font-size:14px;font-weight:400}
+#co-design .co-side{display:flex;flex-direction:column;align-items:flex-end;gap:5px;font-size:12px;color:var(--sub);align-self:stretch;padding:16px 0 8px}
+#co-design .co-count{display:inline-flex;align-items:center;justify-content:center;font-size:12px;min-width:21px;line-height:21px;padding:0 6px;border-radius:20px;font-weight:650;background:var(--active);color:var(--fg)}
+#co-design .co-nav{border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(4,1fr);padding:8px 6px 1px}
+#co-design .co-tab{flex-direction:column;gap:2px;color:var(--sub);font-size:12px;line-height:18px}
+#co-design .co-tab>span{width:57px;height:30px;display:grid;place-items:center;border-radius:22px;position:relative}
+#co-design .co-tab[aria-current="page"]{color:var(--brand);font-weight:700}
+#co-design .co-tab[aria-current="page"]>span{background:var(--active)}
+#co-design .co-tab .co-count{position:absolute;right:1px;top:-3px;color:var(--reverse);background:var(--brand);line-height:16px;font-size:10px;padding:0 4px;min-width:16px}
+#co-design .co-section{padding:14px 17px 4px;color:var(--sub);font-size:13px;font-weight:600}
+#co-design .co-field{display:block;margin:20px 16px 8px;font-size:14px;font-weight:550}
+#co-design .co-field input{width:100%;background:var(--quiet);height:50px;padding:0 14px;border-radius:15px;margin:8px 0;font-size:16px;font-weight:400}
+#co-design .co-field+.co-cta{margin:6px 16px;width:calc(100% - 32px)}
+#co-design .co-empty{display:grid;justify-items:center;text-align:center;padding:50px 18px;gap:10px;color:var(--sub);font-size:14px}
+#co-design .co-empty .co-icon{width:34px;height:34px}
+#co-design .co-entry{display:flex;width:100%;gap:12px;align-items:center;min-height:60px;padding:8px 18px;border-bottom:1px solid var(--line);font-size:15px;text-align:left}
+#co-design .co-entry>span:first-of-type{flex:1;min-width:0;overflow-wrap:anywhere}
+#co-design .co-entry>.co-icon{width:20px;color:var(--accent)}
+#co-design .co-profile{display:flex;flex-direction:column;align-items:center;gap:5px;padding:21px 16px 26px;text-align:center}
+#co-design .co-profile strong{font-size:20px;overflow-wrap:anywhere;max-width:100%;margin-top:6px}
+#co-design .co-banner{display:flex;align-items:center;gap:7px;background:var(--warning);color:var(--warntext);font-size:13px;padding:9px 16px;overflow-wrap:anywhere}
+#co-design .co-banner[role=status]{color:var(--accent);background:var(--quiet)}
+#co-design .co-banner .co-icon{width:17px;height:17px}
+#co-design .co-chat{padding:12px 13px 18px;background:var(--paper)}
+#co-design .co-day{font-size:12px;text-align:center;color:var(--sub);margin:4px 0 16px}
+#co-design .co-line{display:flex;align-items:flex-start;gap:8px;margin-top:13px}
+#co-design .co-line.mine{justify-content:flex-end;text-align:right}
+#co-design .co-block{min-width:0;max-width:76%}
+#co-design .co-sender{font-size:12px;color:var(--sub);margin:0 0 4px 3px}
+#co-design .co-bubble{background:var(--sheet);text-align:left;display:inline-block;white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font-size:16px;line-height:1.52;border-radius:4px var(--round) var(--round);padding:10px 14px;box-shadow:0 1px 2px #173f330c}
+#co-design .mine .co-bubble{background:var(--mine);border-radius:var(--round) 4px var(--round) var(--round)}
+#co-design .co-stamp{font-size:12px;margin:4px 4px 0;color:var(--sub)}
+#co-design .co-retry{margin-left:auto;font-size:13px;color:var(--bad);font-weight:550;text-decoration:underline;text-underline-offset:3px}
+#co-design .co-retry .co-icon{width:16px}
+#co-design .co-compose{display:flex;gap:9px;padding:10px 12px 4px;align-items:flex-end;border-top:1px solid var(--line)}
+#co-design .co-compose textarea{flex:1;display:block;resize:none;font-size:16px;line-height:22px;border-radius:17px;background:var(--quiet);min-height:46px;max-height:112px;padding:12px 14px}
+#co-design .co-compose button{height:46px;width:46px}
+#co-design .co-warn{color:var(--bad);font-size:13px;text-align:left;padding:3px 16px}
+#co-design .co-warn:empty{display:none}
+#co-design .co-hot{color:var(--bad)}
+#co-design .co-green{color:var(--accent)}
+#co-design .co-scenario{display:flex;gap:3px;background:var(--quiet);border-radius:18px;padding:4px;align-items:center;max-width:100%}
+#co-design .co-scenario button{font-size:13px;padding:0 15px;border-radius:14px;min-height:36px;color:var(--sub)}
+#co-design .co-scenario button[aria-pressed=true]{background:var(--sheet);box-shadow:0 1px 3px #173f3315;color:var(--brand);font-weight:700}
+#co-design .co-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#co-design .co-req{display:flex;align-items:center;gap:10px;padding:12px 16px}
+#co-design .co-req b{flex:1;min-width:0;overflow-wrap:anywhere}
+#co-design .co-req button{padding:0 10px}
+#co-design .co-note{font-size:14px;line-height:1.7;margin:14px 18px;color:var(--sub);overflow-wrap:anywhere}
+@media (pointer:coarse){#co-design .co-scenario button{min-height:44px} #co-design .co-search input{font-size:16px}}
+@media (hover:hover){#co-design :is(.co-person,button.co-entry,.co-tool:not(.co-cta)):hover{background:var(--quiet)}}
+</style>
+<script>
+(() => {
+  const root = document.getElementById('co-design');
+  const app = root.querySelector('#co-app');
+  const live = root.querySelector('#co-live');
+  if(location.protocol==='file:'&&!document.title)document.title='ChatOnline · Android 交互预览';
+  const icons = {
+    msg: 'M20.6 15.5A9 9 0 1 0 4 17l-1 4 4.5-1.4A9 9 0 0 0 20.6 15.5ZM8 10h8M8 14h5',
+    room: 'M8 3 5 21M18 3l-3 18M3 9h18M2 15h18',
+    people:'M15 20v-1a6 6 0 0 0-12 0v1M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM16 4q6 3 0 7m1 3q5 1 5 6',
+    me:'M19.5 21a7.5 7.5 0 0 0-15 0M16.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0Z',
+    back:'M15 5 8 12l7 7', next:'m9 5 7 7-7 7',add:'M12 5v14M5 12h14',
+    search:'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5',
+    compose:'M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M9 15l1-4L18 3a2.1 2.1 0 0 1 3 3l-8 8Z',
+    info:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5M12 7.7v.2',
+    send:'m3 4 18 8-18 8 3-8ZM6 12h15', offline:'M2 2l20 20M5 6a16 16 0 0 0-3 2m8-4q7-1 12 4M6 12q2-2 5-2m5 .6 2 1.4m-9 4q3-3 6 0m-3 4h.01',
+    retry:'M3 10a9 9 0 1 1 2 8m-2-8h6M3 10V4', useradd:'M15 20v-1a6 6 0 0 0-12 0v1M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM19 8v6M16 11h6',
+    lock:'M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 1 1 8 0v3M12 14v3',
+    cloud:'M7 19a5 5 0 0 1-1-10 7 7 0 0 1 13 2 4 4 0 0 1-1 8Z', close:'M6 6l12 12M6 18 18 6'
+  };
+  const icon = name => `<svg aria-hidden="true" class="co-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="${icons[name]}"/></svg>`;
+  const escapeText = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+  const self = 'chen';
+  const characters = {
+    Lin:['#f9dcc3','#e98246','fox'], Mika:['#d6e4fa','#f6f4e7','cat'], Noah:['#e4d9f6','#876252','bear'],
+    Yuki:['#dcebb7','#fefbef','bear'], chen:['#d3e9e0','#4f8372','cat'], Iris:['#f8dce1','#d0788c','cat']
+  };
+  function art(name) {
+    if (characters[name]) {
+      const [bg,fur,kind] = characters[name];
+      const ears = kind === 'bear' ? '<circle cx="13" cy="15" r="7"/><circle cx="35" cy="15" r="7"/>' : '<path d="M8 27 9 7 21 16H27L39 7 40 27Z"/>';
+      const face = kind === 'fox' ? '<path fill="#fff1d8" d="M7 25Q24 23 24 33Q26 23 41 25L36 37 24 42 12 37Z"/>' : '<ellipse cx="24" cy="32" rx="9" ry="7" fill="#fff1d8"/>';
+      return `<rect width="48" height="48" fill="${bg}"/><g fill="${fur}">${ears}<ellipse cx="24" cy="28" rx="17" ry="14"/></g>${face}<g fill="#292a2a"><ellipse cx="17" cy="25" rx="1.6" ry="2"/><ellipse cx="31" cy="25" rx="1.6" ry="2"/><path d="M21 30q3-2 6 0l-3 3Z"/></g><path d="M20 34q2 2 4-1 2 3 4 1" stroke="#362b26" fill="none" stroke-linecap="round"/>`;
+    }
+    if (name==='film') return '<rect width="48" height="48" fill="#3b426e"/><circle cx="32" cy="15" r="8" fill="#ffe39c"/><circle cx="28" cy="12" r="7" fill="#3b426e"/><path d="m0 39 11-14 9 9 9-7 19 9v12H0Z" fill="#888bcd"/><path d="M0 38Q17 31 48 42V48H0Z" fill="#222c47"/><path d="M12 9v6m-3-3h6m5 6v4m-2-2h4" stroke="#ffebbb" stroke-width="1.5"/>';
+    if (name==='lab') return '<rect width="48" height="48" fill="#ffd79a"/><g stroke="#664523" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m14 17-7 7 7 7m20-14 7 7-7 7m-7-19-6 24"/></g>';
+    return '<rect width="48" height="48" fill="#b8dfda"/><circle cx="34" cy="12" r="6.5" fill="#ffe594"/><path d="M-2 34 16 9l12 16 7-6 15 17v14H0Z" fill="#488e7c"/><path d="m8 20 8-11 8 11-6-3-3 3-3-2Z" fill="#f4f6e8"/><path d="M0 36Q26 28 48 33v15H0Z" fill="#92c374"/><path d="m0 35 7-13 7 13h-4l6 9H0Zm30 5L40 23l8 14h-3l5 11H27Z" fill="#224f40"/><path d="M29 33Q14 38 26 41T20 49" stroke="#e1f5ef" fill="none" stroke-width="3"/>';
+  }
+  const isRoom = c => !!c.room;
+  const online = name => ['Lin','Mika','Iris'].includes(name) && network!=='down';
+  function avatar(c,size='',presence=false) {
+    const room = isRoom(c), name = room ? c.art : c.name;
+    const image = room || Object.hasOwn(characters,name) ? `<svg viewBox="0 0 48 48">${art(name)}</svg>` : escapeText(name.slice(0,1).toUpperCase());
+    return `<span aria-hidden="true" class="co-avatar ${room?'room':''} ${size}">${image}${presence && online(name)?'<i class="co-dot"></i>':''}</span>`;
+  }
+  const msg = (from,text,time,state='') => ({from,text,time,state});
+  let serial=10, network='up', page='inbox', active=1, stack=[], query='', notice='';
+  const chats = [
+    {id:1,name:'周末徒步队',room:17,art:'hill',owner:self,members:[self,'Mika','Lin','Noah'],unread:2,order:6,items:[
+      msg('Mika','周六走北线怎么样？听说山顶能看到云海。','09:21'),msg(self,'好啊，我来带路线图。','09:26','已发送'),
+      msg('Lin','我带咖啡和小点心！','09:36'),msg('Mika','那我们几点在南门集合？','09:41')]},
+    {id:2,name:'Lin',unread:1,order:5,items:[msg('Lin','早！昨天拍的日落好漂亮。','09:10'),msg(self,'是呀，刚好赶上最后一班轮渡。','09:19','已读'),msg('Lin','照片洗出来了，周六带给你。','09:38')]},
+    {id:3,name:'开发小组',room:28,art:'lab',owner:'Noah',members:['Noah',self,'Lin'],order:4,items:[msg(self,'断网再连，草稿还在。','08:46','已发送'),msg('Noah','我来测一下多端登录。','09:16')]},
+    {id:4,name:'Mika',order:3,draft:'记得带一件外套',items:[msg('Mika','山顶风大吗？','08:52')]},
+    {id:5,name:'深夜放映室',room:35,art:'film',owner:'Yuki',members:['Yuki',self,'Mika'],order:2,items:[msg('Yuki','这周五看哪部电影？','昨天')]},
+    {id:6,name:'Noah',order:1,items:[msg('Noah','明天见。','昨天'),msg(self,'好，明天见！','昨天','已送达')]},
+    {id:7,name:'Yuki',items:[]}
+  ];
+  let friends=['Lin','Mika','Noah','Yuki'], requests=['Iris'],sentRequests=[];
+  const current=()=>chats.find(c=>c.id===active);
+  const count=(n,label='条未读消息')=>n?`<span class="co-count" aria-label="${n} ${label}">${n>99?'99+':n}</span>`:'';
+  const tool=(act,label,glyph,primary=false)=>`<button class="co-tool ${primary?'co-cta':''}" data-act="${act}" aria-label="${label}">${icon(glyph)}</button>`;
+  const entry=(act,label,glyph,suffix='')=>`<button class="co-entry" data-act="${act}">${icon(glyph)}<span>${label}</span>${suffix}${icon('next')}</button>`;
+  const empty=(s,glyph='msg')=>`<div class="co-empty">${icon(glyph)}${s}</div>`;
+  function heading(title,action='',sub='',pic=''){
+    return `<div class="co-head ${stack.length?'inset':''}">${stack.length?tool('back','返回','back'):''}${pic}<div class="co-identity"><h2 class="co-cut">${escapeText(title)}</h2>${sub?`<small>${sub}</small>`:''}</div>${action}</div>`;
+  }
+  function nav(){
+    const unread=chats.reduce((s,c)=>s+(c.unread||0),0);
+    return '<nav class="co-nav" aria-label="主导航">'+[['inbox','msg','消息',unread],['rooms','room','聊天室'],['contacts','people','通讯录',requests.length],['me','me','我']].map(([id,glyph,label,n])=>
+      `<button data-act="tab:${id}" class="co-tab" ${page===id?'aria-current="page"':''}><span>${icon(glyph)}${count(n,id==='contacts'?'条好友申请':undefined)}</span>${label}</button>`).join('')+'</nav>';
+  }
+  function row(c,mode='recent'){
+    let last=c.items.at(-1), text='',status='';
+    if(mode==='recent') {
+      if(c.items.some(m=>m.state==='结果待确认'))status='<span class="co-hot">[待确认] </span>';
+      else if(c.draft)status='<span class="co-green">[草稿] </span>';
+      else if(last?.state==='等待网络')status='<span class="co-green">[待发] </span>';
+      text=c.draft || (last?(last.from===self?'你：':c.room?last.from+'：':'')+last.text:'');
+    } else if(mode==='rooms')text=c.members.length+' 人 · 房间 '+c.room;
+    else text=network==='down'?'状态未知':online(c.name)?'在线':'离线';
+    const trail=mode==='recent'?`<span class="co-side">${last?.time||''}${count(c.unread)}</span>`:mode==='people'?'':count(c.unread)+icon('next');
+    return `<button class="co-person" data-act="open:${c.id}">${avatar(c,'',!c.room)}<span class="co-copy"><span class="co-name"><span class="co-cut">${escapeText(c.name)}</span>${c.room&&mode==='recent'?icon('people'):''}</span><span class="co-cut co-meta">${status}${escapeText(text)}</span></span>${trail}</button>`;
+  }
+  function recent(){
+    const rows=chats.filter(c=>(c.items.length||c.draft)&&c.name.toLowerCase().includes(query.trim().toLowerCase())).sort((a,b)=>(b.order||0)-(a.order||0));
+    return rows.map(c=>row(c)).join('') || empty('没有找到匹配的会话'+(query?'<button class="co-green" data-act="clear">清空搜索</button>':''));
+  }
+  function message(m,i,c){
+    const mine=m.from===self;
+    return `<div class="co-line ${mine?'mine':''}">
+      ${mine?'':avatar({name:m.from},'small')}
+      <div class="co-block">
+        ${!mine&&c.room?`<div class="co-sender">${escapeText(m.from)}</div>`:''}
+        <div class="co-bubble">${escapeText(m.text)}</div>
+        <div class="co-stamp">${m.time}${m.state?' · '+m.state:''}</div>
+        ${m.state==='结果待确认'?`<button class="co-retry" data-act="retry:${i}">${icon('retry')}重试</button>`:''}
+      </div></div>`;
+  }
+  function field(act,label,placeholder,submit){
+    return `<form data-form="${act}"><label class="co-field">${label}<input name="value" autocomplete="off" placeholder="${placeholder}" required></label><button class="co-cta" type="submit">${submit}</button><div role="alert" class="co-warn"></div></form>`;
+  }
+  const section=s=>`<div class="co-section">${s}</div>`;
+  const person=name=>chats.find(c=>!c.room&&c.name===name);
+  function render(scroll=0){
+    const c=current();
+    let top='',body='',foot='',search='';
+    if(page==='inbox'){
+      top=heading('消息',tool('start','发起私聊','compose',true));
+      search=`<label class="co-search">${icon('search')}<input type="search" id="co-search" aria-label="搜索会话或聊天室" placeholder="搜索会话或聊天室" value="${escapeText(query)}"></label>`;
+      body=recent();
+    }else if(page==='rooms'){
+      top=heading('聊天室',tool('create','创建聊天室','add',true));
+      for(const mine of [true,false]){
+        const group=chats.filter(t=>t.room&&(t.owner===self)===mine);
+        body+=section((mine?'我创建的':'我加入的')+' · '+group.length)+group.map(t=>row(t,'rooms')).join('');
+      }
+    }else if(page==='contacts'){
+      top=heading('通讯录',tool('add','添加好友','useradd',true));
+      body=entry('requests','新的朋友','useradd',count(requests.length,'条好友申请'))+section('我的好友 · '+friends.length)+friends.map(n=>row(person(n),'people')).join('');
+    }else if(page==='me'){
+      top=heading('我');
+      body=`<div class="co-profile">${avatar({name:self},'big')}<strong>chen</strong><span class="co-meta">ChatOnline 账号</span></div>`+
+        entry('server','服务器与连接','cloud',`<small>${network==='down'?'已断开':'已连接'}</small>`)+entry('security','账号与安全','lock')+entry('about','关于 ChatOnline','info');
+    }else if(page==='chat'){
+      const subtitle=c.room?c.members.length+' 人 · 房间 '+c.room:network==='down'?'状态未知':online(c.name)?'在线':'离线';
+      top=heading(c.name,tool('detail',c.room?'聊天室详情':'联系人详情','info'),subtitle,avatar(c,'small'));
+      body=c.items.length?c.items.map((m,i)=>{
+        const yesterday=m.time==='昨天';
+        const newDay=i===0||yesterday!==(c.items[i-1].time==='昨天');
+        return (newDay?'<div class="co-day">'+(yesterday?'昨天':'今天')+'</div>':'')+message(m,i,c);
+      }).join(''):empty(c.room?'房间已就绪，发出第一条消息吧':'发一条消息，开始聊天吧');
+      foot=`<form data-form="send" class="co-compose"><textarea name="value" rows="1" aria-label="输入消息" placeholder="输入消息">${escapeText(c.draft||'')}</textarea><button type="submit" class="co-cta co-tool" aria-label="发送" ${c.draft?.trim()?'':'disabled'}>${icon('send')}</button></form><div role="alert" class="co-warn"></div>`;
+    }else if(page==='detail'){
+      top=heading(c.room?'聊天室详情':'联系人详情');
+      body=`<div class="co-profile">${avatar(c,'big')}<strong>${escapeText(c.name)}</strong><span class="co-meta">${c.room?'房间 '+c.room+' · 房主 '+c.owner:friends.includes(c.name)?'我的好友':'非好友'}</span></div>`;
+      if(c.room){
+        const owner=c.owner===self;
+        if(owner)body+=entry('invite','添加成员','useradd');
+        body+=section('成员 · '+c.members.length)+c.members.map(n=>`<div class="co-req">${avatar({name:n},'small')}<b>${escapeText(n)}</b>${n===c.owner?'房主':owner?`<button class="co-hot" data-act="remove:${n}">移除</button>`:''}</div>`).join('');
+      }else body+=entry('back','返回聊天','msg');
+    }else if(page==='invite'){
+      top=heading('添加成员');
+      body=friends.filter(n=>!c.members.includes(n)).map(n=>`<div class="co-req">${avatar({name:n},'small')}<b>${escapeText(n)}</b><button class="co-cta" data-act="invite:${n}">添加</button></div>`).join('')||empty('好友均已在房间中','people');
+    }else if(page==='start'){
+      top=heading('发起私聊');
+      body=section('选择好友')+friends.map(n=>row(person(n),'people')).join('')+entry('add','添加好友','useradd');
+    }else if(page==='create'){
+      top=heading('创建聊天室');
+      body=field('create','聊天室名称','例如：城市散步计划','创建并进入');
+    }else if(page==='add'){
+      top=heading('添加好友');
+      body=field('add','对方账号','字母、数字或下划线','发送好友申请');
+    }else if(page==='requests'){
+      top=heading('新的朋友');
+      body=requests.map(n=>`<div class="co-req">${avatar({name:n})}<b>${escapeText(n)}</b><button data-act="decline:${n}">拒绝</button><button class="co-cta" data-act="accept:${n}">接受</button></div>`).join('')||empty('暂无待处理的好友申请','people');
+    }else {
+      const data={
+        server:['服务器与连接','cloud',network==='down'?'网络已断开，未发出的消息保留在本机。':'已连接 · TLS','chat.example.org:8888 · 演示服务器'],
+        security:['账号与安全','lock','仅此设备 · 未记住密码','改密需要当前密码。网络中断后，若没有自动登录授权，需重新验证账号。'],
+        about:['关于 ChatOnline','msg','ChatOnline · Android 交互预览','这里使用本地模拟数据，不会把消息发给真实用户。']
+      }[page];
+      top=heading(data[0]);
+      body=`<div class="co-empty">${icon(data[1])}<strong>${data[2]}</strong><span>${data[3]}</span></div>`;
+    }
+    const banner=network==='down'?`<div class="co-banner">${icon('offline')}网络已断开，消息将保留在本机</div>`:'';
+    app.innerHTML=top+banner+(notice?`<div class="co-banner" role="status">${escapeText(notice)}</div>`:'')+search+
+      `<div class="co-list ${page==='chat'?'co-chat':''}">${body}</div>`+foot+(stack.length?'':nav());
+    if(page==='chat')fitInput(app.querySelector('textarea'));
+    const list=app.querySelector('.co-list');
+    list.scrollTop=page==='chat'&&scroll===0?list.scrollHeight:scroll;
+    root.querySelectorAll('[data-net]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.net===network)));
+  }
+  function fitInput(input){
+    input.style.height='auto';
+    input.style.height=Math.min(input.scrollHeight,112)+'px';
+    input.form.querySelector('button').disabled=!input.value.trim();
+  }
+  function open(next,id=active){
+    stack.push({page,active,scroll:app.querySelector('.co-list').scrollTop});
+    active=id;
+    if(next==='chat')current().unread=0;
+    page=next;notice='';render();
+  }
+  function back(text=''){
+    const previous=stack.pop();
+    if(!previous)return;
+    page=previous.page;active=previous.active;notice=text;render(previous.scroll);
+  }
+  function feedback(s){notice=s;live.textContent=s;render()}
+  const bytes=s=>new TextEncoder().encode(s).length;
+  function send(c,value){
+    const state=network==='down'?'等待网络':network==='timeout'?'结果待确认':confirmed(c);
+    const item=msg(self,value,'刚刚',state);
+    item.key=++serial;
+    c.order=item.key;c.items.push(item);c.draft='';
+    if(network==='timeout')network='up';
+    live.textContent=state;render();app.querySelector('textarea').focus({preventScroll:true});
+  }
+  function confirmed(c){return c.room&&c.members.length===1?'已保存，暂无其他成员':'已发送'}
+  function setNetwork(mode){
+    const input=app.querySelector('.co-field input');
+    network=mode;
+    if(mode!=='down')for(const c of chats)for(const m of c.items)if(m.state==='等待网络')m.state=confirmed(c);
+    live.textContent=mode==='down'?'模拟断网':mode==='timeout'?'下一次发送将丢失回包':'已恢复在线，等待网络的消息已发送';
+    notice='';render();
+    if(input)app.querySelector('.co-field input').value=input.value;
+  }
+  function save(){
+    const data={page,active,network,stack,read:chats.filter(c=>!c.unread).map(c=>c.id),decision:requests.length?'pending':friends.includes('Iris')?'accept':'decline'};
+    // Only save navigation and sample choices, never typed messages, room names or requests.
+    if(active>7||stack.some(s=>s.active>7)){data.page='rooms';data.active=1;data.stack=[]}
+    window.openai?.setWidgetState?.({modelContent:{view:data.page,network},privateContent:data})?.catch(()=>{});
+  }
+  function restore(state){
+    const s=state?.privateContent;
+    const screens=['inbox','rooms','contacts','me','start','create','add','requests','chat','detail','server','security','about','invite'];
+    const valid=p=>p&&screens.includes(p.page)&&Number.isInteger(p.active)&&chats.some(c=>c.id===p.active)&&(p.page!=='invite'||chats.find(c=>c.id===p.active).room);
+    if(!valid(s)||!['up','down','timeout'].includes(s.network)||!Array.isArray(s.stack)||!s.stack.every(valid)||!Array.isArray(s.read))return;
+    page=s.page;active=s.active;network=s.network;stack=s.stack.map(x=>({...x}));notice='';
+    for(const c of chats)if(s.read.includes(c.id))c.unread=0;
+    if(s.decision!=='pending')requests=[];
+    if(s.decision==='accept'&&!friends.includes('Iris')){friends.push('Iris');chats.push({name:'Iris',id:8,items:[]})}
+  }
+  app.addEventListener('input',e=>{
+    if(e.target.id==='co-search'){
+      query=e.target.value;app.querySelector('.co-list').innerHTML=recent();
+    }else if(e.target.matches('textarea')){
+      current().draft=e.target.value;fitInput(e.target);
+    }
+  });
+  app.addEventListener('submit',e=>{
+    e.preventDefault(); const form=e.target,kind=form.dataset.form;
+    const value=form.elements.namedItem('value').value;
+    const err=s=>{app.querySelector('.co-warn').textContent=s};
+    if(kind==='send'){
+      if(!value.trim())return;
+      if(bytes(value)>4096||bytes(JSON.stringify({text:value}))+220>8192)return err('消息过长，请分段发送');
+      send(current(),value);
+    }else{
+      if(network==='down')return err('请联网后再试');
+      const name=value.trim();
+      if(kind==='create'){
+        if(!name||bytes(name)>64)return err('名称需为 1–64 个 UTF-8 字节');
+        const id=++serial;
+        chats.unshift({id,name,room:100+id,art:'hill',owner:self,members:[self],items:[]});
+        back();open('chat',id);
+      }else{
+        if(!/^[a-zA-Z0-9_]{1,32}$/.test(name))return err('请输入 1–32 位字母、数字或下划线');
+        if(name===self||friends.includes(name))return err('这是你自己或已有好友');
+        if(sentRequests.includes(name))return err('已发送过申请');
+        if(requests.includes(name))return err('对方已申请，请到“新的朋友”处理');
+        sentRequests.push(name);back('已向 '+name+' 发送申请');
+      }
+    }
+    save();
+  });
+  root.addEventListener('click',e=>{
+    const b=e.target.closest('button[data-act],button[data-net]');
+    if(!b)return;
+    if(b.dataset.net){setNetwork(b.dataset.net);save();return}
+    const [act,arg]=b.dataset.act.split(':');
+    const c=current();
+    if(['accept','decline','remove','invite'].includes(act)&&network==='down'){feedback('请联网后再处理');return}
+    if(act==='back')back();
+    else if(act==='tab'){page=arg;stack=[];notice='';render()}
+    else if(act==='clear'){query='';render()}
+    else if(act==='open')open('chat',Number(arg));
+    else if(act==='retry'){
+      const item=c.items[Number(arg)];
+      if(network==='down'){feedback('请联网后再确认发送结果');return}
+      if(item?.state==='结果待确认'){
+        item.state=network==='timeout'?'结果待确认':confirmed(c);network='up';
+        live.textContent='重试：'+item.state;notice='';render();
+      }
+    }else if(act==='accept'||act==='decline'){
+      requests=requests.filter(n=>n!==arg);
+      if(act==='accept'){friends.push(arg);chats.push({id:8,name:arg,items:[]})}
+      back(act==='accept'?'已添加 '+arg+' 为好友':'已拒绝申请');
+    }else if(act==='invite'&&arg){
+      if(c.owner===self&&!c.members.includes(arg))c.members.push(arg);
+      back('已添加 '+arg);
+    }else if(act==='remove'){
+      if(c.owner===self&&arg!==self)c.members=c.members.filter(n=>n!==arg);
+      feedback('已移除 '+arg);
+    }else open(act);
+    save();
+  });
+  restore(window.openai?.widgetState);render();
+  window.addEventListener('openai:set_globals',e=>{
+    if(e.detail?.globals?.widgetState){restore(e.detail.globals.widgetState);render()}
+  });
+  if(globalThis.Tweak){
+    const design={radius:17,row:76};
+    const tweak=new Tweak({container:root.querySelector('.co-phone'),onChange:()=>{
+      root.style.setProperty('--round',design.radius+'px');
+      root.style.setProperty('--rhythm',design.row+'px');
+    }});
+    tweak.addSlider(design,'radius',{label:'气泡与房间头像圆角',min:6,max:23,unit:'px'});
+    tweak.addSlider(design,'row',{label:'会话行高',min:68,max:88,step:2,unit:'px'});
+  }
+})();
+</script>
