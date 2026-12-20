@@ -41,7 +41,7 @@ final class ChatStore extends SQLiteOpenHelper {
         final List<Outgoing> outgoing = new ArrayList<>();
     }
 
-    ChatStore(Context context) { super(context, "chat-cache.db", null, 5); }
+    ChatStore(Context context) { super(context, "chat-cache.db", null, 6); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE events(scope TEXT NOT NULL,id INTEGER NOT NULL,frame TEXT NOT NULL,"
@@ -56,6 +56,7 @@ final class ChatStore extends SQLiteOpenHelper {
                 + "PRIMARY KEY(scope,conversation))");
         createHiddenTable(db);
         createPinsTable(db);
+        createMutesTable(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
@@ -67,6 +68,7 @@ final class ChatStore extends SQLiteOpenHelper {
             db.execSQL("UPDATE outbox SET attempted=1");
         }
         if (oldVersion < 5) createPinsTable(db);
+        if (oldVersion < 6) createMutesTable(db);
     }
 
     private static void createHiddenTable(SQLiteDatabase db) {
@@ -78,19 +80,40 @@ final class ChatStore extends SQLiteOpenHelper {
                 + "PRIMARY KEY(scope,conversation))");
     }
 
+    private static void createMutesTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE muted(scope TEXT NOT NULL,conversation TEXT NOT NULL,"
+                + "PRIMARY KEY(scope,conversation))");
+    }
+
     Set<String> pins(String scope) {
+        return conversationFlags("pinned", scope);
+    }
+
+    Set<String> mutes(String scope) {
+        return conversationFlags("muted", scope);
+    }
+
+    private Set<String> conversationFlags(String table, String scope) {
         Set<String> keys = new LinkedHashSet<>();
         try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT conversation FROM pinned WHERE scope=?", new String[]{scope})) {
+                "SELECT conversation FROM " + table + " WHERE scope=?", new String[]{scope})) {
             while (rows.moveToNext()) keys.add(rows.getString(0));
         }
         return keys;
     }
 
     void pin(String scope, String key, boolean enabled) {
+        setConversationFlag("pinned", scope, key, enabled);
+    }
+
+    void mute(String scope, String key, boolean enabled) {
+        setConversationFlag("muted", scope, key, enabled);
+    }
+
+    private void setConversationFlag(String table, String scope, String key, boolean enabled) {
         SQLiteDatabase db = getWritableDatabase();
-        if (enabled) db.execSQL("INSERT OR IGNORE INTO pinned VALUES(?,?)", new Object[]{scope,key});
-        else db.delete("pinned", "scope=? AND conversation=?", new String[]{scope,key});
+        if (enabled) db.execSQL("INSERT OR IGNORE INTO " + table + " VALUES(?,?)", new Object[]{scope,key});
+        else db.delete(table, "scope=? AND conversation=?", new String[]{scope,key});
     }
 
     void hide(String scope, long id) {

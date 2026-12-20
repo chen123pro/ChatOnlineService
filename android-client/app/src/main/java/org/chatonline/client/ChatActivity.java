@@ -5,8 +5,10 @@ import static org.chatonline.client.ChatUi.*;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.content.res.ColorStateList;
 import android.graphics.Insets;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -225,6 +227,8 @@ public final class ChatActivity extends Activity {
     private final java.util.Set<Long> rooms = new java.util.LinkedHashSet<>();
     private final Map<Long,Long> roomStarts = new LinkedHashMap<>();
     private final Set<String> pinnedConversations = new LinkedHashSet<>();
+    private final Set<String> mutedConversations = new LinkedHashSet<>();
+    private boolean muteStateLoaded;
     private final Map<InboxFilter, Button> inboxFilters = new EnumMap<>(InboxFilter.class);
     private InboxFilter inboxFilter = InboxFilter.ALL;
     private String inboxQuery = "";
@@ -256,6 +260,8 @@ public final class ChatActivity extends Activity {
     private int pickerGeneration;
     private static final int PICK_ATTACHMENT = 41, SAVE_ATTACHMENT = 42;
     private static final String CHAT_CHANNEL = "chat_updates";
+    private static final String NOTICE_SCOPE = "notice_scope";
+    private static final int CHAT_NOTIFICATION_ID = 1;
     private boolean foreground;
     private boolean recoveringSession;
     private Request pending;
@@ -885,7 +891,7 @@ public final class ChatActivity extends Activity {
         ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
-        if (pinnedConversations.contains(entry.key)) end.addView(ui.text("置顶", 12, ACCENT, true));
+        addConversationLabels(end, entry.key);
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
         if (thread.unread > 0) {
             String count = thread.unread > 99 ? "99+" : String.valueOf(thread.unread);
@@ -898,7 +904,7 @@ public final class ChatActivity extends Activity {
         row.addView(end);
         row.setFocusable(true);
         row.setOnClickListener(v -> openChat(thread(thread.user)));
-        row.setOnLongClickListener(v -> showPinMenu(entry));
+        row.setOnLongClickListener(v -> showConversationMenu(entry));
         return row;
     }
 
@@ -918,7 +924,7 @@ public final class ChatActivity extends Activity {
         ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
-        if (pinnedConversations.contains(entry.key)) end.addView(ui.text("置顶", 12, ACCENT, true));
+        addConversationLabels(end, entry.key);
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
         if (group.unread > 0) {
             String count = group.unread > 99 ? "99+" : String.valueOf(group.unread);
@@ -931,26 +937,41 @@ public final class ChatActivity extends Activity {
         row.addView(end);
         row.setFocusable(true);
         row.setOnClickListener(v -> openGroup(group.id, group.name));
-        row.setOnLongClickListener(v -> showPinMenu(entry));
+        row.setOnLongClickListener(v -> showConversationMenu(entry));
         return row;
     }
 
-    private boolean showPinMenu(InboxEntry entry) {
+    private void addConversationLabels(LinearLayout end, String key) {
+        if (pinnedConversations.contains(key)) end.addView(ui.text("置顶", 12, ACCENT, true));
+        if (mutedConversations.contains(key)) end.addView(ui.text("免打扰", 12, MUTED, false));
+    }
+
+    private boolean showConversationMenu(InboxEntry entry) {
         String scope = cacheScope();
         String key = entry.key;
-        boolean pin = !pinnedConversations.contains(key);
+        String[] actions = {
+            pinnedConversations.contains(key) ? "取消置顶" : "置顶会话",
+            mutedConversations.contains(key) ? "取消免打扰" : "消息免打扰"
+        };
         showDialog(new AlertDialog.Builder(this).setTitle(entry.title())
-                .setItems(new String[]{pin ? "置顶会话" : "取消置顶"}, (dialog, which) -> {
+                .setItems(actions, (dialog, which) -> {
                     if (!scope.equals(cacheScope()) ||
                             (entry.isGroup() && accountSync && !rooms.contains(entry.group.id))) return;
+                    boolean pin = which == 0;
+                    Set<String> flags = pin ? pinnedConversations : mutedConversations;
+                    boolean enable = !flags.contains(key);
                     try {
-                        chatStore.pin(scope, key, pin);
-                        if (pin) pinnedConversations.add(key);
-                        else pinnedConversations.remove(key);
-                        if (screen == Screen.INBOX) refreshFilteredInbox();
-                        else if (screen == Screen.DISCOVER) show(Screen.DISCOVER);
+                        if (pin) chatStore.pin(scope, key, enable);
+                        else chatStore.mute(scope, key, enable);
+                        if (enable) flags.add(key);
+                        else flags.remove(key);
+                        if (!pin && enable) dismissChatNotification(key);
+                        if (screen == Screen.INBOX) {
+                            if (pin) refreshFilteredInbox();
+                            else refreshInbox();
+                        } else if (screen == Screen.DISCOVER) show(Screen.DISCOVER);
                     } catch (android.database.SQLException e) {
-                        Toast.makeText(this,"无法保存置顶设置",Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this,"无法保存会话设置",Toast.LENGTH_SHORT).show();
                     }
                 }).create());
         return true;
@@ -1588,6 +1609,7 @@ public final class ChatActivity extends Activity {
     private void openChat(Conversation thread) {
         selected = thread;
         thread.unread = 0;
+        dismissChatNotification(ChatStore.conversation(thread.user, 0));
         show(Screen.CHAT);
         if (!thread.historyLoaded || receipts) requestHistory(0);
         else sendVisibleReceipt();
@@ -1600,6 +1622,7 @@ public final class ChatActivity extends Activity {
             groupConversations.put(id, selectedGroup);
         }
         selectedGroup.unread = 0;
+        dismissChatNotification(ChatStore.conversation("", id));
         show(Screen.GROUP_CHAT);
         if (!selectedGroup.historyLoaded) requestHistory(0);
     }
@@ -2748,45 +2771,61 @@ public final class ChatActivity extends Activity {
 
     private void ensureChatChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(android.app.NotificationManager.class).createNotificationChannel(
-                    new android.app.NotificationChannel(CHAT_CHANNEL,"聊天消息",android.app.NotificationManager.IMPORTANCE_DEFAULT));
+            getSystemService(NotificationManager.class).createNotificationChannel(
+                    new android.app.NotificationChannel(CHAT_CHANNEL,"聊天消息",NotificationManager.IMPORTANCE_DEFAULT));
         }
+    }
+
+    private Uri notificationTarget(String key) {
+        return new Uri.Builder().scheme("chatonline").authority("conversation")
+                .appendPath(cacheScope()).appendPath(key).build();
+    }
+
+    private void dismissChatNotification(String key) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.cancel(notificationTarget(key).toString(), CHAT_NOTIFICATION_ID);
+        // Older builds used an untagged notification ID.
+        manager.cancel((account + "/" + key).hashCode());
     }
 
     private void notifyLive(JSONObject event) {
         String from = event.optString("from");
         long room = event.optLong("group_id");
-        if (foreground || account.equals(from) || !USERNAME.matcher(from).matches() ||
+        String key = ChatStore.conversation(from, room);
+        if (foreground || token.isEmpty() || !muteStateLoaded || mutedConversations.contains(key) ||
+                event.optBoolean("retracted") ||
+                hiddenMessages.contains(event.optLong("id")) || account.equals(from) || !USERNAME.matcher(from).matches() ||
                 (room > 0 && !rooms.contains(room))) return;
-        android.app.NotificationManager manager = getSystemService(android.app.NotificationManager.class);
+        NotificationManager manager = getSystemService(NotificationManager.class);
         if (!manager.areNotificationsEnabled()) return;
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
         ensureChatChannel();
+        Uri target = notificationTarget(key);
         android.content.Intent intent = new android.content.Intent(this,ChatActivity.class)
                 .addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra("notice_account",account).putExtra("notice_peer",from).putExtra("notice_room",room);
-        int tag = (account + "/" + ChatStore.conversation(from,room)).hashCode();
-        android.app.PendingIntent action = android.app.PendingIntent.getActivity(this,tag,intent,
+                .setData(target).putExtra(NOTICE_SCOPE,cacheScope())
+                .putExtra("notice_peer",from).putExtra("notice_room",room);
+        android.app.PendingIntent action = android.app.PendingIntent.getActivity(this,0,intent,
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
         android.app.Notification.Builder notice;
         if (Build.VERSION.SDK_INT >= 26) notice = new android.app.Notification.Builder(this,CHAT_CHANNEL);
         else notice = new android.app.Notification.Builder(this);
-        manager.notify(tag,notice.setSmallIcon(android.R.drawable.stat_notify_chat)
+        manager.notify(target.toString(),CHAT_NOTIFICATION_ID,notice.setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentTitle("ChatOnline").setContentText(room > 0 ? "聊天室有新消息" : "收到新私信")
                 .setContentIntent(action).setAutoCancel(true).build());
     }
 
     private void openNotification() {
         android.content.Intent intent = getIntent();
-        if (token.isEmpty() || !account.equals(intent.getStringExtra("notice_account"))) return;
+        if (token.isEmpty() || !cacheScope().equals(intent.getStringExtra(NOTICE_SCOPE))) return;
         String peer = intent.getStringExtra("notice_peer");
         long room = intent.getLongExtra("notice_room",0);
         if (room > 0) {
             if (!rooms.contains(room)) return;
             openGroup(room,groupThread(room).name);
         } else if (peer != null && USERNAME.matcher(peer).matches()) openChat(thread(peer));
-        intent.removeExtra("notice_account");
+        intent.removeExtra(NOTICE_SCOPE);
     }
 
     @Override protected void onNewIntent(android.content.Intent intent) {
@@ -3019,6 +3058,7 @@ public final class ChatActivity extends Activity {
                 if (id > 0 && !frame.optBoolean("member")) {
                     rooms.remove(id);
                     groupConversations.remove(id);
+                    dismissChatNotification(ChatStore.conversation("", id));
                     if (selectedGroup != null && selectedGroup.id == id) {
                         selectedGroup = null;
                         show(Screen.DISCOVER);
@@ -3134,9 +3174,14 @@ public final class ChatActivity extends Activity {
                     if (password != null) password.setText("");
                     if (!resumed) {
                         pinnedConversations.clear();
-                        try { pinnedConversations.addAll(chatStore.pins(cacheScope())); }
-                        catch (android.database.SQLException e) {
-                            Toast.makeText(this,"无法读取置顶会话",Toast.LENGTH_SHORT).show();
+                        mutedConversations.clear();
+                        muteStateLoaded = false;
+                        try {
+                            pinnedConversations.addAll(chatStore.pins(cacheScope()));
+                            mutedConversations.addAll(chatStore.mutes(cacheScope()));
+                            muteStateLoaded = true;
+                        } catch (android.database.SQLException e) {
+                            Toast.makeText(this,"无法读取本机会话设置",Toast.LENGTH_SHORT).show();
                         }
                         show(Screen.INBOX);
                     } else refreshActiveTimeline();
@@ -3252,7 +3297,8 @@ public final class ChatActivity extends Activity {
         heartbeatHandler.removeCallbacks(responseTimeout);
         heartbeatHandler.removeCallbacks(reconnect);
         boolean changeUnconfirmed = pending == Request.CHANGE_PASSWORD;
-        boolean retry = !reconnectSecret.isEmpty() && !changeUnconfirmed && !"已断开".equals(reason)
+        boolean explicitDisconnect = "已断开".equals(reason);
+        boolean retry = !reconnectSecret.isEmpty() && !changeUnconfirmed && !explicitDisconnect
                 && !reason.contains("TLS") && reconnectAttempt < 6;
         if (retry && (recoveringSession || (!token.isEmpty() && reliableSend))) {
             connection = null;
@@ -3269,6 +3315,10 @@ public final class ChatActivity extends Activity {
             refreshActiveTimeline();
             scheduleReconnect();
             return;
+        }
+        if (!token.isEmpty() || recoveringSession || explicitDisconnect) {
+            getSystemService(NotificationManager.class).cancelAll();
+            getIntent().removeExtra(NOTICE_SCOPE);
         }
         recoveringSession = false;
         if (activeDialog != null) activeDialog.dismiss();
@@ -3290,6 +3340,8 @@ public final class ChatActivity extends Activity {
         downloadReady = null;
         hiddenMessages.clear();
         pinnedConversations.clear();
+        mutedConversations.clear();
+        muteStateLoaded = false;
         inboxFilter = InboxFilter.ALL;
         inboxQuery = "";
         roomsDirty = false;
@@ -3312,7 +3364,7 @@ public final class ChatActivity extends Activity {
         contacts.clear();
         contactsLoaded = false;
         entryMessage = changeUnconfirmed ? reason + "，无法确认密码是否已修改" : reason;
-        entryError = !"已断开".equals(reason);
+        entryError = !explicitDisconnect;
         show(Screen.CONNECT);
         if (retry) {
             scheduleReconnect();
