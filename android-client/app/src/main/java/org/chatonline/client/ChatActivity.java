@@ -13,20 +13,26 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.format.DateUtils;
 import android.text.method.PasswordTransformationMethod;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -39,13 +45,14 @@ import java.security.GeneralSecurityException;
 import java.security.ProviderException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.json.JSONException;
@@ -77,6 +84,7 @@ public final class ChatActivity extends Activity {
         boolean read;
         boolean delivered;
         boolean retracted;
+        String sender = "";
         String attachmentName;
         long attachmentSize;
         final Date time = new Date();
@@ -97,6 +105,22 @@ public final class ChatActivity extends Activity {
         Message(String text, boolean outgoing, long seconds, long id) {
             this(text, outgoing, seconds);
             this.id = id;
+        }
+
+        static Message group(String text, String sender, boolean outgoing, boolean retracted, long seconds, long id) {
+            Message message = new Message(retracted ? "消息已撤回" : text, outgoing, seconds, id);
+            message.sender = sender;
+            message.retracted = retracted;
+            return message;
+        }
+
+        String summaryText() {
+            if (retracted) return text;
+            return (outgoing ? "你：" : sender.isEmpty() ? "" : sender + "：") + text;
+        }
+
+        Object timelineKey() {
+            return id > 0 ? Long.valueOf(id) : this;
         }
     }
 
@@ -127,6 +151,57 @@ public final class ChatActivity extends Activity {
         GroupConversation(long id, String name) { this.id = id; this.name = name; }
     }
 
+    private static final class InboxEntry {
+        final Conversation conversation;
+        final GroupConversation group;
+        final String draft;
+        final ArrayList<ChatStore.Outgoing> queued;
+        final long activity;
+
+        InboxEntry(Conversation conversation, String draft, ArrayList<ChatStore.Outgoing> queued) {
+            this.conversation = conversation;
+            this.group = null;
+            this.draft = draft;
+            this.queued = queued;
+            this.activity = latest(conversation.messages);
+        }
+
+        InboxEntry(GroupConversation group, String draft, ArrayList<ChatStore.Outgoing> queued) {
+            this.conversation = null;
+            this.group = group;
+            this.draft = draft;
+            this.queued = queued;
+            this.activity = latest(group.messages);
+        }
+
+        private static long latest(ArrayDeque<Message> messages) {
+            Message last = messages.peekLast();
+            return last == null ? 0L : last.time.getTime();
+        }
+
+        boolean isGroup() { return group != null; }
+
+        String title() { return isGroup() ? group.name : conversation.user; }
+
+        int unread() { return isGroup() ? group.unread : conversation.unread; }
+
+        Message last() { return isGroup() ? group.messages.peekLast() : conversation.messages.peekLast(); }
+
+        boolean failed() {
+            for (ChatStore.Outgoing item : queued) if (item.failed) return true;
+            return false;
+        }
+
+        boolean pending() {
+            for (ChatStore.Outgoing item : queued) if (!item.failed) return true;
+            return false;
+        }
+
+        boolean hasDraft() { return !draft.trim().isEmpty(); }
+
+        boolean needsAttention() { return unread() > 0 || failed() || pending() || hasDraft(); }
+    }
+
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
     private final Map<Long, GroupConversation> groupConversations = new LinkedHashMap<>();
     private final Map<String, Boolean> onlineFriends = new LinkedHashMap<>();
@@ -138,7 +213,7 @@ public final class ChatActivity extends Activity {
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
     private LinearLayout page, inbox, messages;
-    private ScrollView messageScroll;
+    private TimelinePane timelinePane;
     private EditText username, password, composer, conversationSearch;
     private CheckBox rememberPassword;
     private Button primary, secondary, send;
@@ -218,6 +293,7 @@ public final class ChatActivity extends Activity {
     }
 
     private void show(Screen next) {
+        if (timelinePane != null && timelinePane.search != null) timelinePane.search.dialog.dismiss();
         screen = next;
         page.removeAllViews();
         page.requestFocus();
@@ -226,7 +302,7 @@ public final class ChatActivity extends Activity {
         primary = secondary = send = null;
         notice = chatNotice = friendRequestSummary = null;
         inbox = messages = null;
-        messageScroll = null;
+        timelinePane = null;
         switch (screen) {
             case CONNECT: buildEntry(false); break;
             case AUTH: buildEntry(true); break;
@@ -448,7 +524,7 @@ public final class ChatActivity extends Activity {
 
         LinearLayout tools = ui.row();
         ui.pad(tools, 20, 14, 20, 10);
-        TextView section = ui.text("在线私聊", 16, MUTED, true);
+        TextView section = ui.text("全部会话", 16, MUTED, true);
         tools.addView(section, new LinearLayout.LayoutParams(0, -2, 1));
         tools.addView(ui.button("好友", false, v -> showFriendsMenu()));
         tools.addView(ui.button("群组", false, v -> showGroupsMenu()));
@@ -610,7 +686,6 @@ public final class ChatActivity extends Activity {
     }
 
     private void refreshInbox() {
-        if (inboxSummary != null) inboxSummary.setText(unreadSummary());
         inbox.removeAllViews();
         if (conversations.isEmpty() && groupConversations.isEmpty()) {
             LinearLayout empty = ui.column();
@@ -622,18 +697,21 @@ public final class ChatActivity extends Activity {
             return;
         }
         String query = conversationSearch == null ? "" : value(conversationSearch).trim().toLowerCase(java.util.Locale.ROOT);
-        ArrayList<Conversation> ordered = new ArrayList<>(conversations.values());
-        Collections.reverse(ordered);
-        ordered.sort(Comparator.comparingInt((Conversation item) -> item.unread == 0 ? 1 : 0));
+        ArrayList<InboxEntry> ordered = new ArrayList<>();
+        for (Conversation thread : conversations.values()) ordered.add(inboxEntry(thread));
+        for (GroupConversation group : groupConversations.values()) ordered.add(inboxEntry(group));
+        ordered.sort((left, right) -> {
+            int activity = Long.compare(right.activity, left.activity);
+            if (activity != 0) return activity;
+            int attention = Boolean.compare(right.needsAttention(), left.needsAttention());
+            if (attention != 0) return attention;
+            return left.title().compareToIgnoreCase(right.title());
+        });
+        if (inboxSummary != null) inboxSummary.setText(inboxSummary(ordered));
         int visible = 0;
-        for (Conversation thread : ordered) {
-            if (!query.isEmpty() && !thread.user.toLowerCase(java.util.Locale.ROOT).contains(query)) continue;
-            ui.add(inbox, conversationRow(thread), 8);
-            visible++;
-        }
-        for (GroupConversation group : groupConversations.values()) {
-            if (!query.isEmpty() && !group.name.toLowerCase(java.util.Locale.ROOT).contains(query)) continue;
-            ui.add(inbox, groupRow(group), 8);
+        for (InboxEntry entry : ordered) {
+            if (!query.isEmpty() && !matchesInbox(entry, query)) continue;
+            ui.add(inbox, entry.isGroup() ? groupRow(entry.group, entry) : conversationRow(entry.conversation, entry), 8);
             visible++;
         }
         if (visible == 0) {
@@ -647,7 +725,81 @@ public final class ChatActivity extends Activity {
         }
     }
 
+    private InboxEntry inboxEntry(Conversation thread) {
+        String draft = thread.draft;
+        ArrayList<ChatStore.Outgoing> queued = new ArrayList<>();
+        try {
+            draft = chatStore.draft(cacheScope(),thread.user,0);
+            queued.addAll(chatStore.queued(cacheScope(),thread.user,0));
+        } catch (android.database.SQLException ignored) { }
+        return new InboxEntry(thread,draft,queued);
+    }
+
+    private InboxEntry inboxEntry(GroupConversation group) {
+        String draft = group.draft;
+        ArrayList<ChatStore.Outgoing> queued = new ArrayList<>();
+        try {
+            draft = chatStore.draft(cacheScope(),"",group.id);
+            queued.addAll(chatStore.queued(cacheScope(),"",group.id));
+        } catch (android.database.SQLException ignored) { }
+        return new InboxEntry(group,draft,queued);
+    }
+
+    private boolean matchesInbox(InboxEntry entry, String query) {
+        if (entry.title().toLowerCase(java.util.Locale.ROOT).contains(query)) return true;
+        Message last = entry.last();
+        if (last != null && last.summaryText().toLowerCase(java.util.Locale.ROOT).contains(query)) return true;
+        if (entry.draft.toLowerCase(java.util.Locale.ROOT).contains(query)) return true;
+        for (ChatStore.Outgoing item : entry.queued)
+            if (item.text.toLowerCase(java.util.Locale.ROOT).contains(query)) return true;
+        return false;
+    }
+
+    private String inboxSummary(ArrayList<InboxEntry> entries) {
+        int unread = 0, pending = 0, failed = 0, drafts = 0;
+        for (InboxEntry entry : entries) {
+            unread += entry.unread();
+            for (ChatStore.Outgoing item : entry.queued) {
+                if (item.failed) ++failed;
+                else ++pending;
+            }
+            if (entry.hasDraft()) ++drafts;
+        }
+        StringBuilder summary = new StringBuilder();
+        if (unread > 0) summary.append(unread).append(" 条未读");
+        if (pending > 0) appendSummary(summary,pending + " 条待发送");
+        if (failed > 0) appendSummary(summary,failed + " 条发送失败");
+        if (drafts > 0) appendSummary(summary,drafts + " 个草稿");
+        return summary.length() == 0 ? "所有消息都已读" : summary.toString();
+    }
+
+    private static void appendSummary(StringBuilder summary, String value) {
+        if (summary.length() > 0) summary.append(" · ");
+        summary.append(value);
+    }
+
+    private String entrySummary(InboxEntry entry) {
+        if (entry.failed()) return "发送失败 · 进入会话重试";
+        if (entry.hasDraft()) return "草稿：" + entry.draft;
+        if (entry.pending()) {
+            for (ChatStore.Outgoing item : entry.queued)
+                if (sendingItem != null && sendingItem.id.equals(item.id)) return "发送中…";
+            return "待发送 · 网络恢复后自动发送";
+        }
+        Message last = entry.last();
+        if (last == null) return entry.isGroup() ? "暂无群消息" : "暂无消息";
+        return last.summaryText();
+    }
+
+    private int entrySummaryColor(InboxEntry entry) {
+        return entry.failed() ? ERROR : entry.pending() || entry.hasDraft() ? ACCENT : MUTED;
+    }
+
     private View conversationRow(Conversation thread) {
+        return conversationRow(thread,inboxEntry(thread));
+    }
+
+    private View conversationRow(Conversation thread, InboxEntry entry) {
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
         row.setElevation(ui.dp(1));
@@ -659,8 +811,7 @@ public final class ChatActivity extends Activity {
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         ui.add(info, preview(thread.user, 17, INK, true), 0);
         Message last = thread.messages.peekLast();
-        String summary = last == null ? "暂无消息" : (last.outgoing ? "你：" : "") + last.text;
-        ui.add(info, preview(summary, 14, MUTED, false), 2);
+        ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
@@ -679,6 +830,10 @@ public final class ChatActivity extends Activity {
     }
 
     private View groupRow(GroupConversation group) {
+        return groupRow(group,inboxEntry(group));
+    }
+
+    private View groupRow(GroupConversation group, InboxEntry entry) {
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
         row.setElevation(ui.dp(1));
@@ -690,7 +845,7 @@ public final class ChatActivity extends Activity {
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         ui.add(info, preview(group.name, 17, INK, true), 0);
         Message last = group.messages.peekLast();
-        ui.add(info, preview(last == null ? "暂无群消息" : last.text, 14, MUTED, false), 2);
+        ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
@@ -1092,7 +1247,7 @@ public final class ChatActivity extends Activity {
                     targetThread.hasOlder = historyPaging && frame.optBoolean("has_more");
                     if (screen == Screen.CHAT && selected == targetThread) {
                         refreshMessages(!older);
-                        messageScroll.post(this::sendVisibleReceipt);
+                        timelinePane.post(this::sendVisibleReceipt);
                     }
                 } else if (request == Request.HISTORY_GROUP && targetGroup != null) {
                     ArrayDeque<Message> merged = new ArrayDeque<>();
@@ -1100,10 +1255,8 @@ public final class ChatActivity extends Activity {
                         JSONObject item = history.optJSONObject(i);
                         if (item == null || hiddenMessages.contains(item.optLong("id"))) continue;
                         String from = item.optString("from");
-                        String text = account.equals(from) ? item.optString("text")
-                                : from + "：" + item.optString("text");
-                        Message message = new Message(text, account.equals(from),item.optLong("time"),item.optLong("id"));
-                        message.retracted = item.optBoolean("retracted");
+                        Message message = Message.group(item.optString("text"), from, account.equals(from),
+                            item.optBoolean("retracted"), item.optLong("time"), item.optLong("id"));
                         readAttachment(message,item);
                         merged.addLast(message);
                     }
@@ -1308,6 +1461,9 @@ public final class ChatActivity extends Activity {
         activeDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (activeDialog == dialog) activeDialog = null;
+            if (timelinePane != null && timelinePane.search != null && timelinePane.search.dialog == dialog) {
+                timelinePane.search = null;
+            }
             if (passwordChange != null && passwordChange.dialog == dialog) {
                 passwordChange.clear();
                 passwordChange = null;
@@ -1460,19 +1616,16 @@ public final class ChatActivity extends Activity {
         header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
         ui.add(identity, preview(selectedGroup.name, 19, INK, true), 0);
         ui.add(identity, ui.text("群聊 · 编号 " + selectedGroup.id, 12, MUTED, false), 0);
+        header.addView(ui.button("搜索", false, v -> searchTimeline()));
         if (roomDetails) header.addView(ui.button("详情",false,v -> requestGroupInfo(selectedGroup.id,"")));
         identity.setOnLongClickListener(v -> {
-            searchTimeline(selectedGroup.messages);
+            searchTimeline();
             return true;
         });
         ui.add(page, header, 0);
         divider();
 
-        messageScroll = new ScrollView(this);
-        messages = ui.column();
-        ui.pad(messages, 16, 14, 16, 16);
-        messageScroll.addView(messages, new ScrollView.LayoutParams(-1, -2));
-        page.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addTimelinePane();
         divider();
 
         LinearLayout footer = ui.column();
@@ -1499,7 +1652,8 @@ public final class ChatActivity extends Activity {
         refreshGroupMessages(true);
     }
 
-    private void refreshGroupMessages(boolean scrollToBottom) {
+    private void refreshGroupMessages(boolean followIfNear) {
+        timelinePane.beforeRefresh(followIfNear);
         messages.removeAllViews();
         historyControl(selectedGroup.messages,selectedGroup.historyLoaded,selectedGroup.hasOlder);
         if (selectedGroup.messages.isEmpty()) {
@@ -1509,11 +1663,14 @@ public final class ChatActivity extends Activity {
         }
         for (Message message : selectedGroup.messages) {
             LinearLayout line = ui.row();
+            line.setTag(message.timelineKey());
             line.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             LinearLayout bubble = ui.column();
             bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
             bubble.setElevation(ui.dp(1));
             ui.pad(bubble, 13, 8, 13, 8);
+            if (!message.outgoing && !message.retracted && !message.sender.isEmpty())
+                ui.add(bubble, preview(message.sender, 12, ACCENT, true), 0);
             TextView content = ui.text(message.text, 16, INK, false);
             content.setOnLongClickListener(v -> { messageActions(message); return true; });
             content.setMaxWidth(ui.dp(Math.max(120, Math.min(400,
@@ -1524,7 +1681,7 @@ public final class ChatActivity extends Activity {
             ui.add(messages, line, 8);
         }
         showOutbox("",selectedGroup.id);
-        if (scrollToBottom) messageScroll.post(() -> messageScroll.scrollTo(0, messages.getHeight()));
+        timelinePane.refreshSearch();
     }
 
     private void renderGroupComposer() {
@@ -1565,6 +1722,7 @@ public final class ChatActivity extends Activity {
     private void completeGroupSend(long messageId, long seconds) {
         if (pendingGroup == null) return;
         pendingGroup.messages.addLast(new Message(pendingText, true, seconds, messageId));
+        if (trimHistory(pendingGroup.messages) && historyPaging) pendingGroup.hasOlder = true;
         pendingGroup.draft = "";
         pendingGroup.error = "";
         if (screen == Screen.GROUP_CHAT && selectedGroup == pendingGroup) {
@@ -1595,30 +1753,18 @@ public final class ChatActivity extends Activity {
         TextView title = preview(selected.user, 19, INK, true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         ui.add(identity, title, 0);
+        header.addView(ui.button("搜索", false, v -> searchTimeline()));
         identity.setOnLongClickListener(v -> {
-            searchTimeline(selected.messages);
+            searchTimeline();
             return true;
         });
-        identity.removeAllViews();
-        ui.add(identity, title, 0);
         boolean online = Boolean.TRUE.equals(onlineFriends.get(selected.user));
         ui.add(identity, ui.text(online ? "在线" : "离线", 12, online ? ACCENT : MUTED, false), 3);
         ui.add(identity, ui.text("在线私聊", 12, MUTED, false), 0);
         ui.add(page, header, 0);
         divider();
 
-        messageScroll = new ScrollView(this);
-        messages = ui.column();
-        ui.pad(messages, 16, 14, 16, 16);
-        messageScroll.addView(messages, new ScrollView.LayoutParams(-1, -2));
-        LinearLayout history = messages;
-        messageScroll.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int oldHeight = oldBottom - oldTop;
-            if (oldHeight > bottom - top && history.getHeight() - oldHeight - view.getScrollY() < ui.dp(56)) {
-                view.scrollTo(0, history.getHeight());
-            }
-        });
-        page.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addTimelinePane();
         divider();
 
         LinearLayout footer = ui.column();
@@ -1668,7 +1814,8 @@ public final class ChatActivity extends Activity {
         feedback(chatNotice, message, !sendingHere && !message.isEmpty());
     }
 
-    private void refreshMessages(boolean scrollToBottom) {
+    private void refreshMessages(boolean followIfNear) {
+        timelinePane.beforeRefresh(followIfNear);
         messages.removeAllViews();
         historyControl(selected.messages,selected.historyLoaded,selected.hasOlder);
         if (selected.messages.isEmpty()) {
@@ -1678,6 +1825,7 @@ public final class ChatActivity extends Activity {
         }
         for (Message message : selected.messages) {
             LinearLayout line = ui.row();
+            line.setTag(message.timelineKey());
             line.setGravity(message.outgoing ? Gravity.END : Gravity.START);
             LinearLayout bubble = ui.column();
             bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
@@ -1704,10 +1852,118 @@ public final class ChatActivity extends Activity {
             ui.add(messages, line, 8);
         }
         showOutbox(selected.user,0);
-        if (scrollToBottom) {
-            ScrollView scroll = messageScroll;
-            LinearLayout history = messages;
-            scroll.post(() -> scroll.scrollTo(0, history.getHeight()));
+        timelinePane.refreshSearch();
+    }
+
+    private void addTimelinePane() {
+        timelinePane = new TimelinePane();
+        messages = timelinePane.body;
+        page.addView(timelinePane, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private final class TimelinePane extends FrameLayout {
+        final ScrollView scroll = new ScrollView(ChatActivity.this);
+        final LinearLayout body = ui.column();
+        final Button latest;
+        final int threshold = ui.dp(56);
+        boolean refreshing, follow;
+        Object anchor, highlightedMessage, pendingJump;
+        int anchorOffset, previousY;
+        TimelineSearch search;
+
+        TimelinePane() {
+            super(ChatActivity.this);
+            ui.pad(body, 16, 14, 16, 16);
+            scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+            addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+            latest = ui.button("↓ 回到最新", false, button -> {
+                clearHighlight();
+                follow = true;
+                scroll.scrollTo(0, body.getHeight());
+                post(ChatActivity.this::sendVisibleReceipt);
+            });
+            latest.setVisibility(View.INVISIBLE);
+            FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            position.setMarginEnd(ui.dp(12));
+            position.bottomMargin = ui.dp(8);
+            addView(latest, position);
+            scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> updateLatest());
+        }
+
+        private boolean nearBottom() {
+            return body.getHeight() - scroll.getHeight() - scroll.getScrollY() <= threshold;
+        }
+
+        boolean followingLatest() {
+            return highlightedMessage == null && nearBottom();
+        }
+
+        boolean showingNewest() {
+            return !refreshing && highlightedMessage == null && !scroll.canScrollVertically(1);
+        }
+
+        void refreshSearch() {
+            if (search != null) search.update();
+        }
+
+        void jumpTo(Object key) {
+            if (body.findViewWithTag(key) == null) return;
+            clearHighlight();
+            highlightedMessage = pendingJump = key;
+            requestLayout();
+        }
+
+        private void clearHighlight() {
+            if (highlightedMessage != null) {
+                View row = body.findViewWithTag(highlightedMessage);
+                if (row != null) row.setBackground(null);
+            }
+            highlightedMessage = pendingJump = null;
+        }
+
+        void beforeRefresh(boolean followIfNear) {
+            if (refreshing) return;
+            refreshing = true;
+            follow = followIfNear && followingLatest();
+            previousY = scroll.getScrollY();
+            anchor = null;
+            if (follow) return;
+            for (int index = 0; index < body.getChildCount(); index++) {
+                View row = body.getChildAt(index);
+                if (row.getTag() != null && row.getBottom() > previousY) {
+                    anchor = row.getTag();
+                    anchorOffset = row.getTop() - previousY;
+                    break;
+                }
+            }
+        }
+
+        @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            boolean followResize = !refreshing && scroll.getHeight() != bottom - top && followingLatest();
+            super.onLayout(changed, left, top, right, bottom);
+            if (pendingJump != null) {
+                View row = body.findViewWithTag(pendingJump);
+                if (row != null) scroll.scrollTo(0, row.getTop() - ui.dp(8));
+                pendingJump = null;
+            } else if (followResize || (refreshing && follow)) {
+                scroll.scrollTo(0, body.getHeight());
+            } else if (refreshing) {
+                View row = anchor == null ? null : body.findViewWithTag(anchor);
+                scroll.scrollTo(0, row == null ? previousY : row.getTop() - anchorOffset);
+            }
+            refreshing = false;
+            anchor = null;
+            if (highlightedMessage != null) {
+                View row = body.findViewWithTag(highlightedMessage);
+                if (row == null) highlightedMessage = null;
+                else if (row.getBackground() == null) row.setBackground(ui.rounded(LIME, 17, ACCENT));
+            }
+            updateLatest();
+        }
+
+        private void updateLatest() {
+            boolean showLatest = highlightedMessage != null || !nearBottom();
+            latest.setVisibility(showLatest ? View.VISIBLE : View.INVISIBLE);
         }
     }
 
@@ -1715,20 +1971,104 @@ public final class ChatActivity extends Activity {
         return android.text.format.DateFormat.getTimeFormat(this).format(message.time);
     }
 
-    private void searchTimeline(ArrayDeque<Message> timeline) {
-        EditText input = ui.input("搜索已加载消息",InputType.TYPE_CLASS_TEXT);
-        showDialog(new AlertDialog.Builder(this).setTitle("搜索本会话").setView(input)
-                .setNegativeButton("取消",null).setPositiveButton("搜索",(dialog,which) -> {
-                    String query = value(input).trim().toLowerCase(java.util.Locale.ROOT);
-                    if (query.isEmpty()) return;
-                    ArrayList<String> matches = new ArrayList<>();
-                    for (Message message : timeline)
-                        if (message.text.toLowerCase(java.util.Locale.ROOT).contains(query))
-                            matches.add(time(message) + "  " + message.text);
-                    if (matches.isEmpty()) matches.add("已加载消息中没有匹配项");
-                    showDialog(new AlertDialog.Builder(this).setTitle("搜索结果")
-                            .setItems(matches.toArray(new String[0]),null).setPositiveButton("关闭",null).create());
-                }).create());
+    private void searchTimeline() {
+        if (timelinePane == null) return;
+        TimelineSearch search = screen == Screen.CHAT
+                ? new TimelineSearch(timelinePane, selected.messages, selected.user)
+                : new TimelineSearch(timelinePane, selectedGroup.messages, "");
+        timelinePane.search = search;
+        showDialog(search.dialog);
+    }
+
+    private final class TimelineSearch {
+        final TimelinePane pane;
+        final ArrayDeque<Message> timeline;
+        final String peer;
+        final AlertDialog dialog;
+        final EditText input = ui.input("搜索已加载消息", InputType.TYPE_CLASS_TEXT);
+        final TextView status = ui.text("", 14, MUTED, false);
+        final ArrayAdapter<CharSequence> results =
+                new ArrayAdapter<>(ChatActivity.this, android.R.layout.simple_list_item_1);
+        final ArrayList<Object> keys = new ArrayList<>();
+
+        TimelineSearch(TimelinePane pane, ArrayDeque<Message> timeline, String peer) {
+            this.pane = pane;
+            this.timeline = timeline;
+            this.peer = peer;
+            LinearLayout content = ui.column();
+            ui.pad(content, 20, 12, 20, 8);
+            ui.add(content, input, 0);
+            status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            ui.add(content, status, 10);
+            ListView list = new ListView(ChatActivity.this);
+            list.setAdapter(results);
+            content.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+            dialog = new AlertDialog.Builder(ChatActivity.this).setTitle("搜索本会话")
+                    .setView(content).setNegativeButton("关闭", null).create();
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+            input.setOnEditorActionListener((view, action, event) -> {
+                if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+                getSystemService(InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
+                return true;
+            });
+            list.setOnItemClickListener((parent, row, position, id) -> {
+                Object key = keys.get(position);
+                dialog.dismiss();
+                if (timelinePane == pane) pane.jumpTo(key);
+            });
+            input.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+                public void onTextChanged(CharSequence text, int start, int before, int count) { update(); }
+                public void afterTextChanged(Editable text) { }
+            });
+            input.requestFocus();
+            update();
+        }
+
+        void update() {
+            keys.clear();
+            results.setNotifyOnChange(false);
+            results.clear();
+            String query = value(input).trim();
+            if (query.isEmpty()) {
+                status.setText("输入关键词，只搜索本会话已加载的消息。");
+            } else {
+                Pattern term = Pattern.compile(query,
+                        Pattern.LITERAL | Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+                for (Iterator<Message> it = timeline.descendingIterator(); it.hasNext(); ) {
+                    Message message = it.next();
+                    if (message.retracted) continue;
+                    String sender = message.outgoing ? "你" : peer.isEmpty() ? message.sender : peer;
+                    String text = sender.isEmpty() ? message.text : sender + "：" + message.text;
+                    Matcher match = term.matcher(text);
+                    if (!match.find()) continue;
+                    keys.add(message.timelineKey());
+                    results.add(resultPreview(message, text, match.start(), match.end()));
+                }
+                status.setText(keys.isEmpty() ? "已加载的消息中没有匹配项"
+                        : keys.size() + " 条匹配 · 点按定位");
+            }
+            results.notifyDataSetChanged();
+        }
+
+        private CharSequence resultPreview(Message message, String text, int start, int end) {
+            int before = Math.min(24, text.codePointCount(0, start));
+            int excerptStart = text.offsetByCodePoints(start, -before);
+            int excerptEnd = text.offsetByCodePoints(excerptStart,
+                    Math.min(96, text.codePointCount(excerptStart, text.length())));
+            String timestamp = DateUtils.formatDateTime(ChatActivity.this, message.time.getTime(),
+                    DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_SHOW_TIME);
+            SpannableStringBuilder label = new SpannableStringBuilder(timestamp).append('\n');
+            if (excerptStart > 0) label.append("…");
+            int offset = label.length() - excerptStart;
+            label.append(text.substring(excerptStart, excerptEnd).replace('\n', ' ').replace('\r', ' '));
+            label.setSpan(new ForegroundColorSpan(ACCENT), offset + start, offset + Math.min(end, excerptEnd),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (excerptEnd < text.length()) label.append("…");
+            return label;
+        }
     }
 
     private void messageActions(Message message) {
@@ -1793,20 +2133,18 @@ public final class ChatActivity extends Activity {
                                 Toast.makeText(this,"无法提交撤回",Toast.LENGTH_SHORT).show();
                             }
                         }).create());
-            } else if (screen == Screen.CHAT && selected != null) searchTimeline(selected.messages);
-            else if (screen == Screen.GROUP_CHAT && selectedGroup != null) searchTimeline(selectedGroup.messages);
+            } else searchTimeline();
         }).create());
     }
 
     private void addMessage(Conversation thread, Message message) {
-        if (thread.messages.size() >= MAX_MESSAGES) thread.messages.removeFirst();
         thread.messages.addLast(message);
+        if (trimHistory(thread.messages) && historyPaging) thread.hasOlder = true;
         conversations.remove(thread.user);
         conversations.put(thread.user, thread);
         if (screen == Screen.INBOX) refreshInbox();
         if (screen == Screen.CHAT && selected == thread) {
-            int distance = messages.getHeight() - messageScroll.getHeight() - messageScroll.getScrollY();
-            refreshMessages(message.outgoing || distance < ui.dp(56));
+            refreshMessages(true);
         }
     }
 
@@ -2329,7 +2667,7 @@ public final class ChatActivity extends Activity {
     private void sendVisibleReceipt() {
         if (!receipts || pending != null || passiveResponses != 0 || connection == null) return;
         boolean reading = screen == Screen.CHAT && selected != null && hasWindowFocus() &&
-                !messageScroll.canScrollVertically(1) &&
+                timelinePane != null && timelinePane.showingNewest() &&
                 selected.syncThrough > Math.max(selected.receiptRequested,selected.localReadThrough);
         if (reading) {
             reportReceipt(selected,true);
@@ -2441,10 +2779,10 @@ public final class ChatActivity extends Activity {
             if (accountSync && (!rooms.contains(groupId) || id <= roomStarts.getOrDefault(groupId,0L))) return;
             GroupConversation group = groupThread(groupId);
             if (updateExisting(group.messages,id,retracted)) return;
-            Message message = new Message(outgoing || retracted ? text : from + "：" + text,outgoing,seconds,id);
-            message.retracted = retracted;
+            Message message = Message.group(text, from, outgoing, retracted, seconds, id);
             readAttachment(message,frame);
             appendInOrder(group.messages,message);
+            if (trimHistory(group.messages) && historyPaging) group.hasOlder = true;
             if (!retracted && !outgoing && countUnread && (screen != Screen.GROUP_CHAT || selectedGroup != group))
                 group.unread = Math.min(100,group.unread + 1);
         } else {
@@ -2461,6 +2799,7 @@ public final class ChatActivity extends Activity {
             message.read = outgoing && id > 0 && id <= thread.readThrough;
             message.delivered = outgoing && id > 0 && id <= thread.deliveredThrough;
             appendInOrder(thread.messages,message);
+            if (trimHistory(thread.messages) && historyPaging) thread.hasOlder = true;
             conversations.remove(thread.user);
             conversations.put(thread.user,thread);
         }
@@ -2489,17 +2828,28 @@ public final class ChatActivity extends Activity {
             incoming.addLast(message);
             mergeHistory(timeline,incoming);
         }
+    }
+
+    private boolean trimHistory(ArrayDeque<Message> timeline) {
+        if (timeline.size() <= MAX_MESSAGES) return false;
+        boolean open = (screen == Screen.CHAT && selected != null && selected.messages == timeline) ||
+                (screen == Screen.GROUP_CHAT && selectedGroup != null && selectedGroup.messages == timeline);
+        // Do not evict the visible anchor or matching rows while reading older messages.
+        if (open && (timelinePane.refreshing || !timelinePane.followingLatest() || timelinePane.search != null)) {
+            return false;
+        }
         while (timeline.size() > MAX_MESSAGES) timeline.removeFirst();
+        return true;
     }
 
     private void refreshActiveTimeline() {
         if (screen == Screen.INBOX) refreshInbox();
         if (screen == Screen.CHAT && selected != null) {
-            refreshMessages(false);
+            refreshMessages(true);
             renderComposer();
         }
         if (screen == Screen.GROUP_CHAT && selectedGroup != null) {
-            refreshGroupMessages(false);
+            refreshGroupMessages(true);
             renderGroupComposer();
         }
     }
@@ -2567,8 +2917,9 @@ public final class ChatActivity extends Activity {
             if (!token.isEmpty() && "group_message".equals(frame.optString("event"))) {
                 long groupId = frame.optLong("group_id");
                 GroupConversation group = groupThread(groupId);
-                group.messages.addLast(new Message(from + "：" + frame.optString("text"), false,
-                        frame.optLong("time"), frame.optLong("id")));
+                group.messages.addLast(Message.group(frame.optString("text"), from, account.equals(from),
+                    frame.optBoolean("retracted"), frame.optLong("time"), frame.optLong("id")));
+                if (trimHistory(group.messages) && historyPaging) group.hasOlder = true;
                 if (screen == Screen.GROUP_CHAT && selectedGroup == group) {
                     refreshGroupMessages(true);
                 } else {
