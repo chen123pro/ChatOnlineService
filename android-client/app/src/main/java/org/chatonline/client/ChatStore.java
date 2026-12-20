@@ -9,7 +9,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /** Account-scoped cache. The sync cursor is committed together with its page. */
@@ -29,6 +31,11 @@ final class ChatStore extends SQLiteOpenHelper {
             this.failed = failed;
             this.asset = asset;
         }
+    }
+
+    static final class InboxState {
+        String draft = "";
+        final List<Outgoing> outgoing = new ArrayList<>();
     }
 
     ChatStore(Context context) { super(context, "chat-cache.db", null, 3); }
@@ -68,6 +75,31 @@ final class ChatStore extends SQLiteOpenHelper {
     }
 
     static String conversation(String peer, long group) { return group > 0 ? "g:" + group : "d:" + peer; }
+
+    Map<String, InboxState> inbox(String scope) {
+        Map<String, InboxState> states = new LinkedHashMap<>();
+        // One statement reads drafts and the outbox from a consistent snapshot.
+        try (Cursor rows = getReadableDatabase().rawQuery(
+                "SELECT conversation,body,NULL AS intent,'' AS peer,0 AS room,0 AS failed,"
+                        + "'' AS asset,0 AS position FROM drafts WHERE scope=? "
+                        + "UNION ALL SELECT NULL,body,intent,peer,room,failed,asset,rowid FROM outbox WHERE scope=? "
+                        + "ORDER BY position", new String[]{scope, scope})) {
+            while (rows.moveToNext()) {
+                String body = rows.getString(1);
+                if (rows.isNull(2)) {
+                    if (!body.trim().isEmpty())
+                        states.computeIfAbsent(rows.getString(0), key -> new InboxState()).draft = body;
+                } else {
+                    String peer = rows.getString(3);
+                    long group = rows.getLong(4);
+                    Outgoing item = new Outgoing(rows.getString(2), peer, group, body, rows.getInt(5) != 0,
+                            rows.getString(6));
+                    states.computeIfAbsent(conversation(peer, group), key -> new InboxState()).outgoing.add(item);
+                }
+            }
+        }
+        return states;
+    }
 
     String draft(String scope, String peer, long group) {
         try (Cursor row = getReadableDatabase().rawQuery(

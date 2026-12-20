@@ -45,10 +45,12 @@ import java.security.GeneralSecurityException;
 import java.security.ProviderException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -155,28 +157,16 @@ public final class ChatActivity extends Activity {
         final Conversation conversation;
         final GroupConversation group;
         final String draft;
-        final ArrayList<ChatStore.Outgoing> queued;
+        final List<ChatStore.Outgoing> queued;
         final long activity;
 
-        InboxEntry(Conversation conversation, String draft, ArrayList<ChatStore.Outgoing> queued) {
+        InboxEntry(Conversation conversation, GroupConversation group, ChatStore.InboxState local, String fallback) {
             this.conversation = conversation;
-            this.group = null;
-            this.draft = draft;
-            this.queued = queued;
-            this.activity = latest(conversation.messages);
-        }
-
-        InboxEntry(GroupConversation group, String draft, ArrayList<ChatStore.Outgoing> queued) {
-            this.conversation = null;
             this.group = group;
-            this.draft = draft;
-            this.queued = queued;
-            this.activity = latest(group.messages);
-        }
-
-        private static long latest(ArrayDeque<Message> messages) {
-            Message last = messages.peekLast();
-            return last == null ? 0L : last.time.getTime();
+            this.draft = local == null ? fallback : local.draft;
+            this.queued = local == null ? Collections.emptyList() : local.outgoing;
+            Message last = last();
+            this.activity = last == null ? 0L : last.time.getTime();
         }
 
         boolean isGroup() { return group != null; }
@@ -517,7 +507,7 @@ public final class ChatActivity extends Activity {
         TextView title = ui.text("会话", 32, INK, true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         ui.add(header, title, 15);
-        inboxSummary = ui.text(unreadSummary(), 13, MUTED, false);
+        inboxSummary = ui.text("", 13, MUTED, false);
         ui.add(header, inboxSummary, 5);
         ui.add(header, ui.text("已登录 · " + account, 14, MUTED, false), 2);
         ui.add(page, header, 0);
@@ -630,7 +620,11 @@ public final class ChatActivity extends Activity {
         ui.add(content, ui.button("创建聊天室", true, v -> promptGroupCreate()), 0);
         ui.add(content, ui.button("刷新聊天室", false, v -> requestSocial(Request.SYNC_ROOMS,
                 json("op","groups","token",token))), 8);
-        for (long id : rooms) ui.add(content, groupRow(groupThread(id)), 10);
+        Map<String, ChatStore.InboxState> local = readInboxState();
+        for (long id : rooms) {
+            InboxEntry entry = groupInboxEntry(groupThread(id), local);
+            ui.add(content, groupRow(entry), 10);
+        }
         if (rooms.isEmpty()) ui.add(content,ui.text("还没有加入聊天室",14,MUTED,false),18);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
@@ -678,28 +672,10 @@ public final class ChatActivity extends Activity {
         addBottomNav(Screen.ME);
     }
 
-    private String unreadSummary() {
-        int total = 0;
-        for (Conversation thread : conversations.values()) total += thread.unread;
-        for (GroupConversation group : groupConversations.values()) total += group.unread;
-        return total == 0 ? "所有消息都已读" : total + " 条未读消息";
-    }
-
     private void refreshInbox() {
         inbox.removeAllViews();
-        if (conversations.isEmpty() && groupConversations.isEmpty()) {
-            LinearLayout empty = ui.column();
-            ui.pad(empty, 18, 18, 18, 18);
-            empty.setBackground(ui.rounded(WHITE, 18, LINE));
-            ui.add(empty, ui.text("还没有会话", 19, INK, true), 0);
-            ui.add(empty, ui.text("输入用户名或打开群组，开始聊天。", 14, MUTED, false), 4);
-            ui.add(inbox, empty, 2);
-            return;
-        }
         String query = conversationSearch == null ? "" : value(conversationSearch).trim().toLowerCase(java.util.Locale.ROOT);
-        ArrayList<InboxEntry> ordered = new ArrayList<>();
-        for (Conversation thread : conversations.values()) ordered.add(inboxEntry(thread));
-        for (GroupConversation group : groupConversations.values()) ordered.add(inboxEntry(group));
+        ArrayList<InboxEntry> ordered = inboxEntries(readInboxState());
         ordered.sort((left, right) -> {
             int activity = Long.compare(right.activity, left.activity);
             if (activity != 0) return activity;
@@ -711,7 +687,7 @@ public final class ChatActivity extends Activity {
         int visible = 0;
         for (InboxEntry entry : ordered) {
             if (!query.isEmpty() && !matchesInbox(entry, query)) continue;
-            ui.add(inbox, entry.isGroup() ? groupRow(entry.group, entry) : conversationRow(entry.conversation, entry), 8);
+            ui.add(inbox, entry.isGroup() ? groupRow(entry) : conversationRow(entry), 8);
             visible++;
         }
         if (visible == 0) {
@@ -719,30 +695,49 @@ public final class ChatActivity extends Activity {
             ui.pad(empty, 18, 20, 18, 20);
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
             empty.setBackground(ui.rounded(WHITE, 18, LINE));
-            ui.add(empty, ui.text(query.isEmpty() ? "暂无会话" : "没有找到匹配的会话", 18, INK, true), 0);
-            ui.add(empty, ui.text(query.isEmpty() ? "开始一段私聊，或创建一个群组" : "请尝试搜索其他用户名或群组", 14, MUTED, false), 7);
+            ui.add(empty, ui.text(ordered.isEmpty() ? "暂无会话" : "没有找到匹配的会话", 18, INK, true), 0);
+            ui.add(empty, ui.text(ordered.isEmpty() ? "开始一段私聊，或打开聊天室" : "请尝试搜索其他关键词", 14, MUTED, false), 7);
             ui.add(inbox, empty, 10);
         }
     }
 
-    private InboxEntry inboxEntry(Conversation thread) {
-        String draft = thread.draft;
-        ArrayList<ChatStore.Outgoing> queued = new ArrayList<>();
+    private Map<String, ChatStore.InboxState> readInboxState() {
         try {
-            draft = chatStore.draft(cacheScope(),thread.user,0);
-            queued.addAll(chatStore.queued(cacheScope(),thread.user,0));
-        } catch (android.database.SQLException ignored) { }
-        return new InboxEntry(thread,draft,queued);
+            return chatStore.inbox(cacheScope());
+        } catch (android.database.SQLException ignored) {
+            return null;
+        }
     }
 
-    private InboxEntry inboxEntry(GroupConversation group) {
-        String draft = group.draft;
-        ArrayList<ChatStore.Outgoing> queued = new ArrayList<>();
-        try {
-            draft = chatStore.draft(cacheScope(),"",group.id);
-            queued.addAll(chatStore.queued(cacheScope(),"",group.id));
-        } catch (android.database.SQLException ignored) { }
-        return new InboxEntry(group,draft,queued);
+    private ArrayList<InboxEntry> inboxEntries(Map<String, ChatStore.InboxState> local) {
+        ArrayList<InboxEntry> entries = new ArrayList<>();
+        for (Conversation thread : conversations.values()) {
+            ChatStore.InboxState saved = local == null ? null : local.get(ChatStore.conversation(thread.user, 0));
+            InboxEntry entry = new InboxEntry(thread, null, saved, local == null ? thread.draft : "");
+            if (entry.last() != null || entry.needsAttention()) entries.add(entry);
+        }
+        for (GroupConversation group : groupConversations.values()) {
+            if (accountSync && !rooms.contains(group.id)) continue;
+            InboxEntry entry = groupInboxEntry(group, local);
+            if (entry.last() != null || entry.needsAttention()) entries.add(entry);
+        }
+        if (local != null) {
+            for (Map.Entry<String, ChatStore.InboxState> saved : local.entrySet()) {
+                String key = saved.getKey();
+                if (!key.startsWith("d:")) continue;
+                String peer = key.substring(2);
+                if (USERNAME.matcher(peer).matches() && !conversations.containsKey(peer)) {
+                    // Leave recovered rows out of the bounded live conversation map until opened.
+                    entries.add(new InboxEntry(new Conversation(peer), null, saved.getValue(), ""));
+                }
+            }
+        }
+        return entries;
+    }
+
+    private InboxEntry groupInboxEntry(GroupConversation group, Map<String, ChatStore.InboxState> local) {
+        ChatStore.InboxState saved = local == null ? null : local.get(ChatStore.conversation("", group.id));
+        return new InboxEntry(null, group, saved, local == null ? group.draft : "");
     }
 
     private boolean matchesInbox(InboxEntry entry, String query) {
@@ -779,12 +774,12 @@ public final class ChatActivity extends Activity {
     }
 
     private String entrySummary(InboxEntry entry) {
-        if (entry.failed()) return "发送失败 · 进入会话重试";
+        if (entry.failed()) return reliableSend ? "发送失败 · 进入会话重试" : "发送失败 · 当前服务端不支持重试";
         if (entry.hasDraft()) return "草稿：" + entry.draft;
         if (entry.pending()) {
             for (ChatStore.Outgoing item : entry.queued)
                 if (sendingItem != null && sendingItem.id.equals(item.id)) return "发送中…";
-            return "待发送 · 网络恢复后自动发送";
+            return reliableSend ? "待发送 · 网络恢复后自动发送" : "待发送 · 当前服务端不支持发送待发消息";
         }
         Message last = entry.last();
         if (last == null) return entry.isGroup() ? "暂无群消息" : "暂无消息";
@@ -795,11 +790,8 @@ public final class ChatActivity extends Activity {
         return entry.failed() ? ERROR : entry.pending() || entry.hasDraft() ? ACCENT : MUTED;
     }
 
-    private View conversationRow(Conversation thread) {
-        return conversationRow(thread,inboxEntry(thread));
-    }
-
-    private View conversationRow(Conversation thread, InboxEntry entry) {
+    private View conversationRow(InboxEntry entry) {
+        Conversation thread = entry.conversation;
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
         row.setElevation(ui.dp(1));
@@ -825,15 +817,12 @@ public final class ChatActivity extends Activity {
         }
         row.addView(end);
         row.setFocusable(true);
-        row.setOnClickListener(v -> openChat(thread));
+        row.setOnClickListener(v -> openChat(thread(thread.user)));
         return row;
     }
 
-    private View groupRow(GroupConversation group) {
-        return groupRow(group,inboxEntry(group));
-    }
-
-    private View groupRow(GroupConversation group, InboxEntry entry) {
+    private View groupRow(InboxEntry entry) {
+        GroupConversation group = entry.group;
         LinearLayout row = ui.row();
         row.setBackground(ui.ripple(WHITE, 18, LINE));
         row.setElevation(ui.dp(1));
@@ -2466,13 +2455,13 @@ public final class ChatActivity extends Activity {
     }
 
     private void showOutbox(String peer, long group) {
-        if (!reliableSend) return;
         try {
             for (ChatStore.Outgoing item : chatStore.queued(cacheScope(),peer,group)) {
                 TextView body = ui.text(item.text,16,INK,false);
                 body.setTextIsSelectable(true);
                 ui.add(messages,body,10);
-                if (item.failed) ui.add(messages,ui.button("未发送 · 重试",false,v -> {
+                if (!reliableSend) ui.add(messages, ui.text("已保留 · 当前服务端不支持发送待发消息", 12, MUTED, false), 2);
+                else if (item.failed) ui.add(messages,ui.button("未发送 · 重试",false,v -> {
                     chatStore.retry(cacheScope(),item);
                     sendOutbox();
                     refreshActiveTimeline();
