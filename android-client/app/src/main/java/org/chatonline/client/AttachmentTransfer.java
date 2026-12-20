@@ -65,6 +65,7 @@ final class AttachmentTransfer {
 
     boolean uploading() { return messageId == 0; }
     boolean complete() { return offset == bytes.length; }
+    int percentComplete() { return offset * 100 / bytes.length; }
 
     JSONObject request(String token) throws JSONException {
         JSONObject request = new JSONObject().put("op",uploading() ? "asset_put" : "asset_get")

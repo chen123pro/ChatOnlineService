@@ -20,6 +20,7 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.format.DateUtils;
+import android.text.format.Formatter;
 import android.text.method.PasswordTransformationMethod;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
@@ -35,6 +36,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -236,13 +238,14 @@ public final class ChatActivity extends Activity {
     private ChatUi ui;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
-    private LinearLayout page, inbox, messages;
+    private LinearLayout page, inbox, messages, attachmentProgress;
     private ScrollView inboxScroll;
     private TimelinePane timelinePane;
     private EditText username, password, composer, conversationSearch;
     private CheckBox rememberPassword;
     private Button primary, secondary, send;
-    private TextView notice, chatNotice, inboxSummary, friendRequestSummary;
+    private TextView notice, chatNotice, inboxSummary, friendRequestSummary, attachmentStatus;
+    private ProgressBar attachmentBar;
     private Screen screen;
     private OnBackInvokedCallback backCallback;
     private AlertDialog activeDialog;
@@ -329,6 +332,9 @@ public final class ChatActivity extends Activity {
         primary = secondary = send = null;
         notice = chatNotice = friendRequestSummary = null;
         inbox = messages = null;
+        attachmentProgress = null;
+        attachmentStatus = null;
+        attachmentBar = null;
         inboxScroll = null;
         inboxFilters.clear();
         timelinePane = null;
@@ -1750,6 +1756,7 @@ public final class ChatActivity extends Activity {
         ui.pad(footer, 12, 8, 12, 10);
         chatNotice = feedback();
         ui.add(footer, chatNotice, 0);
+        addAttachmentProgress(footer);
         LinearLayout actions = ui.row();
         composer = ui.input("输入群消息", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -1787,11 +1794,7 @@ public final class ChatActivity extends Activity {
             ui.pad(bubble, 13, 8, 13, 8);
             if (!message.outgoing && !message.retracted && !message.sender.isEmpty())
                 ui.add(bubble, preview(message.sender, 12, ACCENT, true), 0);
-            TextView content = ui.text(message.text, 16, INK, false);
-            content.setOnLongClickListener(v -> { messageActions(message); return true; });
-            content.setMaxWidth(ui.dp(Math.max(120, Math.min(400,
-                    getResources().getConfiguration().screenWidthDp - 110))));
-            ui.add(bubble, content, 0);
+            ui.add(bubble, messageContent(message), 0);
             ui.add(bubble, ui.text(time(message), 11, MUTED, false), 2);
             line.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
             ui.add(messages, line, 8);
@@ -1889,6 +1892,7 @@ public final class ChatActivity extends Activity {
         ui.pad(footer, 12, 8, 12, 10);
         chatNotice = feedback();
         ui.add(footer, chatNotice, 0);
+        addAttachmentProgress(footer);
         LinearLayout actions = ui.row();
         actions.setGravity(Gravity.BOTTOM);
         composer = ui.input("输入消息", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1947,11 +1951,7 @@ public final class ChatActivity extends Activity {
             bubble.setBackground(ui.rounded(message.outgoing ? MINT : WHITE, 17, message.outgoing ? 0 : LINE));
             bubble.setElevation(ui.dp(1));
             ui.pad(bubble, 13, 8, 13, 8);
-            TextView content = ui.text(message.text, 16, INK, false);
-            int available = getResources().getConfiguration().screenWidthDp;
-            content.setMaxWidth(ui.dp(Math.max(120, Math.min(400, available - 110))));
-            content.setOnLongClickListener(v -> { messageActions(message); return true; });
-            ui.add(bubble, content, 0);
+            ui.add(bubble, messageContent(message), 0);
             String meta = message.outgoing ? (message.read ? "已读 · " :
                     message.delivered ? "已送达 · " : "已发送 · ") + time(message)
                     : time(message);
@@ -1969,6 +1969,48 @@ public final class ChatActivity extends Activity {
         }
         showOutbox(selected.user,0);
         timelinePane.refreshSearch();
+    }
+
+    private View messageContent(Message message) {
+        int available = getResources().getConfiguration().screenWidthDp;
+        int maxWidth = ui.dp(Math.max(120, Math.min(400, available - 110)));
+        View.OnLongClickListener actions = v -> { messageActions(message); return true; };
+        if (message.retracted || message.attachmentName == null) {
+            TextView body = ui.text(message.text, 16, INK, false);
+            body.setMaxWidth(maxWidth);
+            body.setOnLongClickListener(actions);
+            return body;
+        }
+
+        LinearLayout content = ui.column();
+        String name = message.attachmentName.isEmpty() ? "附件" : message.attachmentName;
+        String size = message.attachmentSize > 0
+                ? Formatter.formatShortFileSize(this, message.attachmentSize) : "大小未知";
+        boolean saveable = canSaveAttachment(message);
+        LinearLayout card = ui.column();
+        card.setMinimumHeight(ui.dp(48));
+        card.setOnLongClickListener(actions);
+        TextView title = ui.text(name, 16, INK, true);
+        title.setMaxWidth(maxWidth);
+        ui.add(card, title, 0);
+        TextView detail = ui.text(saveable ? size + " · 点按保存" : size, 12, MUTED, false);
+        detail.setMaxWidth(maxWidth);
+        ui.add(card, detail, 3);
+        if (saveable) {
+            card.setFocusable(true);
+            card.setContentDescription("保存附件：" + name + "，" + size);
+            title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            detail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.setOnClickListener(v -> startAttachmentDownload(message));
+        }
+        ui.add(content, card, 0);
+        if (!message.text.isEmpty() && !message.text.equals(name) && !message.text.equals("附件：" + name)) {
+            TextView caption = ui.text(message.text, 15, INK, false);
+            caption.setMaxWidth(maxWidth);
+            caption.setOnLongClickListener(actions);
+            ui.add(content, caption, 4);
+        }
+        return content;
     }
 
     private void addTimelinePane() {
@@ -2193,7 +2235,7 @@ public final class ChatActivity extends Activity {
             options.add("复制");
             options.add("引用到输入框");
             if (reliableSend && message.attachmentName == null) options.add("转发给用户");
-            if (attachments && message.attachmentName != null) options.add("保存附件");
+            if (canSaveAttachment(message)) options.add("保存附件");
             if (canRetract && message.outgoing && message.id > 0) options.add("为所有人撤回");
         }
         if (message.id > 0) options.add("仅本机删除");
@@ -2218,16 +2260,7 @@ public final class ChatActivity extends Activity {
                             else Toast.makeText(this,"请输入有效的接收者账号",Toast.LENGTH_SHORT).show();
                         }).create());
             } else if ("保存附件".equals(actions[which])) {
-                try {
-                    if (transfer != null || pending != null) {
-                        Toast.makeText(this,"请等待当前操作完成",Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    transfer = AttachmentTransfer.download(message.attachmentName,message.id,message.attachmentSize);
-                    transferNext();
-                } catch (java.io.IOException e) {
-                    Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();
-                }
+                startAttachmentDownload(message);
             } else if ("仅本机删除".equals(actions[which])) {
                 try {
                     chatStore.hide(cacheScope(),message.id);
@@ -2457,14 +2490,80 @@ public final class ChatActivity extends Activity {
         message.attachmentSize = asset.optLong("size");
     }
 
+    private boolean canSaveAttachment(Message message) {
+        return attachments && !message.retracted && message.attachmentName != null && message.id > 0
+                && message.attachmentSize > 0 && message.attachmentSize <= AttachmentTransfer.MAX_BYTES;
+    }
+
+    private void startAttachmentDownload(Message message) {
+        if (!canSaveAttachment(message) || hiddenMessages.contains(message.id)) return;
+        if (connection == null || token.isEmpty()) {
+            Toast.makeText(this,"连接恢复后可保存附件",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (transfer != null || downloadReady != null || pending != null) {
+            Toast.makeText(this,"请等待当前操作完成",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            transfer = AttachmentTransfer.download(message.attachmentName,message.id,message.attachmentSize);
+            renderAttachmentProgress();
+            transferNext();
+        } catch (IOException e) {
+            Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void addAttachmentProgress(LinearLayout footer) {
+        attachmentProgress = ui.column();
+        LinearLayout row = ui.row();
+        attachmentStatus = preview("", 13, ACCENT, true);
+        row.addView(attachmentStatus, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(ui.button("取消传输", false, v -> confirmCancelAttachment()));
+        ui.add(attachmentProgress, row, 0);
+        attachmentBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        attachmentBar.setMax(100);
+        attachmentBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        ui.add(attachmentProgress, attachmentBar, 0);
+        ui.add(footer, attachmentProgress, 0);
+        renderAttachmentProgress();
+    }
+
+    private void renderAttachmentProgress() {
+        if (attachmentProgress == null) return;
+        AttachmentTransfer item = transfer;
+        attachmentProgress.setVisibility(item == null ? View.GONE : View.VISIBLE);
+        if (item == null) return;
+        int percent = item.percentComplete();
+        String label = (item.uploading() ? "上传 " : "下载 ") + percent + "% · " + item.name;
+        if (!TextUtils.equals(attachmentStatus.getText(), label)) attachmentStatus.setText(label);
+        if (attachmentBar.getProgress() != percent) attachmentBar.setProgress(percent);
+    }
+
+    private void clearActiveTransfer() {
+        transfer = null;
+        renderAttachmentProgress();
+    }
+
+    private void confirmCancelAttachment() {
+        AttachmentTransfer item = transfer;
+        if (item == null) return;
+        showDialog(new AlertDialog.Builder(this).setTitle("取消附件传输？")
+                .setNegativeButton("继续",null).setPositiveButton("取消传输",(dialog,which) -> {
+                    if (transfer != item) return;
+                    clearActiveTransfer();
+                    Toast.makeText(this,"已取消附件传输",Toast.LENGTH_SHORT).show();
+                }).create());
+    }
+
     private Button attachmentButton(String peer, long group) {
         Button button = ui.button("＋",false,v -> {
             if (transfer != null) {
-                showDialog(new AlertDialog.Builder(this).setTitle("取消附件传输？")
-                        .setNegativeButton("继续",null).setPositiveButton("取消传输",(dialog,which) -> {
-                            transfer = null;
-                            Toast.makeText(this,"已取消附件传输",Toast.LENGTH_SHORT).show();
-                        }).create());
+                confirmCancelAttachment();
+                return;
+            }
+            if (downloadReady != null || pending == Request.ASSET) {
+                Toast.makeText(this,"请等待当前操作完成",Toast.LENGTH_SHORT).show();
                 return;
             }
             pickerPeer = peer;
@@ -2508,12 +2607,16 @@ public final class ChatActivity extends Activity {
                 AttachmentTransfer item = AttachmentTransfer.upload(getContentResolver(),uri,peer,group);
                 runOnUiThread(() -> {
                     if (pickedGeneration != generation || isDestroyed()) return;
-                    if (transfer != null || pending != null) {
+                    if (connection == null || token.isEmpty()) {
+                        Toast.makeText(this,"连接恢复后请重新选择附件",Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (transfer != null || downloadReady != null || pending != null) {
                         Toast.makeText(this,"请等待当前操作完成，再选择文件",Toast.LENGTH_LONG).show();
                         return;
                     }
                     transfer = item;
-                    Toast.makeText(this,"正在上传 " + item.name,Toast.LENGTH_SHORT).show();
+                    renderAttachmentProgress();
                     transferNext();
                 });
             } catch (java.io.IOException | SecurityException e) {
@@ -2529,7 +2632,7 @@ public final class ChatActivity extends Activity {
             writeRequest(transfer.request(token));
             pending = Request.ASSET;
         } catch (JSONException | IllegalArgumentException | IllegalStateException e) {
-            transfer = null;
+            clearActiveTransfer();
             Toast.makeText(this,"附件请求未完成",Toast.LENGTH_LONG).show();
         }
     }
@@ -2540,9 +2643,11 @@ public final class ChatActivity extends Activity {
         try {
             item.accept(frame);
             if (!item.complete()) {
+                renderAttachmentProgress();
                 transferNext();
                 return;
             }
+            clearActiveTransfer();
             if (item.uploading()) {
                 chatStore.queue(cacheScope(),item.peer,item.group,"附件：" + item.name,false,item.assetId);
                 if (!sendOutbox()) refreshActiveTimeline();
@@ -2554,10 +2659,11 @@ public final class ChatActivity extends Activity {
                 save.putExtra(android.content.Intent.EXTRA_TITLE,item.name);
                 startActivityForResult(save,SAVE_ATTACHMENT);
             }
-        } catch (java.io.IOException | IllegalArgumentException | android.database.SQLException e) {
+        } catch (java.io.IOException | IllegalArgumentException | android.database.SQLException
+                 | android.content.ActivityNotFoundException e) {
+            clearActiveTransfer();
+            if (downloadReady == item) downloadReady = null;
             Toast.makeText(this,"附件传输未完成：" + e.getMessage(),Toast.LENGTH_LONG).show();
-        } finally {
-            if (pending != Request.ASSET) transfer = null;
         }
     }
 
@@ -3309,7 +3415,7 @@ public final class ChatActivity extends Activity {
             historyThread = null;
             historyGroup = null;
             sendingItem = null;
-            transfer = null;
+            clearActiveTransfer();
             token = "";
             recoveringSession = true;
             refreshActiveTimeline();
