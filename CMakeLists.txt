@@ -21,6 +21,7 @@ target_compile_definitions(chat-server PRIVATE ASIO_STANDALONE)
 target_include_directories(chat-server SYSTEM PRIVATE ${ASIO_INCLUDE_DIR})
 target_link_libraries(chat-server PRIVATE chat-core OpenSSL::SSL Threads::Threads)
 install(TARGETS chat-server RUNTIME DESTINATION bin)
+install(PROGRAMS scripts/chat-online-db.py DESTINATION bin RENAME chat-online-db)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -33,5 +34,7 @@ if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME chat-integration COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:chat-server>)
+    add_test(NAME chat-db-tool COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/db_tool.py)
     set_tests_properties(chat-integration PROPERTIES TIMEOUT 180)
 endif()

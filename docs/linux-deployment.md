@@ -13,7 +13,7 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 包含 GoogleTest 单元测试及独立的 Python TLS 集成测试。集成测试使用临时证书、临时数据库和本机网卡上的临时端口，不需要正式部署配置。多网卡或无默认路由时，用 `CHAT_TEST_IP=<本机真实IPv4> ctest --test-dir build --output-on-failure` 指定测试网卡。只构建服务端时可传 `-DBUILD_TESTING=OFF`，无需 GoogleTest 和 Python。
+CTest 包含 GoogleTest 单元测试、备份工具测试和 Python TLS 集成测试。集成测试使用临时证书、临时数据库和本机网卡上的临时端口，不需要正式部署配置；其中包含在线备份后启动独立数据库副本，以及旧库恢复后升级两项演练。多网卡或无默认路由时，用 `CHAT_TEST_IP=<本机真实IPv4> ctest --test-dir build --output-on-failure` 指定测试网卡。只构建服务端时可传 `-DBUILD_TESTING=OFF`，无需 GoogleTest 和 Python；备份工具运行时仍需要 Python 3（标准库即可）。
 
 ## 安装和配置
 
@@ -51,7 +51,19 @@ journalctl -u chat-online -o cat --since '1 hour ago' | jq -Rc 'fromjson? | sele
 
 ### 备份、恢复与升级
 
-1. 安装 SQLite 命令行工具，通过其在线 `.backup` 功能备份服务所用的账户数据库；备份应包括聊天、附件、发送意图、撤回与回执表。保留原文件权限和只允许服务账号读取的备份目录。
-2. 对备份运行 `PRAGMA integrity_check;`；在独立实例、独立端口和新路径加载备份，确认已有账号、好友、群组、历史、撤回和附件仍可读取。不要拿正在写入的线上库做恢复演练。
-3. 升级时服务启动会创建缺失表及待取历史引用列。先备份，再部署服务端，最后升级 Android；旧客户端可以继续使用未扩展的 v1。版本回退前停写并保留新数据库副本，不能用旧备份覆盖更新期间的新消息。已使用附件或撤回后，优先前滚修复；旧版不能完整解释这些数据。
-4. 发布时使用单独的 Android 发布签名。调试 APK 用于联调；证书与签名密钥不进入 Git。目标负载下记录空闲连接、私聊、群扇出、附件与集中重连的响应延迟和错误率，避免把配置连接数当作容量承诺。
+安装服务时会同时安装 `chat-online-db`。以下示例假设 `accounts_db` 指向 `/var/lib/chat-online/accounts.db`；自定义部署请使用配置中的实际路径。
+
+```sh
+sudo install -d -m 0700 -o chat-online -g chat-online /var/lib/chat-online/backups
+db=/var/lib/chat-online/accounts.db
+backup="/var/lib/chat-online/backups/accounts-$(date -u +%Y%m%dT%H%M%SZ).db"
+sudo -u chat-online /usr/local/bin/chat-online-db backup "$db" "$backup"
+sudo -u chat-online /usr/local/bin/chat-online-db verify "$backup"
+sudo -u chat-online /usr/local/bin/chat-online-db restore "$backup" /var/lib/chat-online/accounts-rehearsal.db
+```
+
+- **在线备份**：使用 SQLite Backup API 生成包含已提交 WAL 数据的独立数据库文件，包含账号、历史、附件、发送意图、撤回和回执；不需要复制 `-wal` 或 `-shm`。工具通过完整性检查后才发布文件，在 Linux 上新文件权限为 0600。目标目录须已存在并支持硬链接；如果目标文件或 SQLite 伴生文件已存在，工具拒绝写入。
+- **恢复演练**：使用独立配置、不同端口和恢复后的新数据库路径启动服务。验证登录、好友、群组、历史、撤回、附件和旧发送标识重试。备份保留原样；启动新版服务迁移的是恢复副本，不是备份文件。
+- **正式升级与回退**：先演练，再停止旧实例写入并做一份停服快照；然后部署新版服务端，启动并核对数据后再升级 Android。服务启动时创建缺失表及待取历史引用列，旧客户端可继续使用未扩展的 v1。需要切换恢复库时，先停服务并保留现库，然后修改配置的 `accounts_db` 指向验证过的新文件；不要覆盖旧路径。旧快照不包含备份后写入的新消息，已使用附件或撤回后优先前滚。
+
+正式发布仍需单独的 Android 发布签名、真机验收和目标机负载记录。调试 APK 用于联调；证书与签名密钥不进入 Git。
