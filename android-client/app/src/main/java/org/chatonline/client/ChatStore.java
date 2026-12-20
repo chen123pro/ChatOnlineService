@@ -19,17 +19,18 @@ final class ChatStore extends SQLiteOpenHelper {
     static final class Outgoing {
         final String id, peer, text, asset;
         final long group;
-        final boolean failed;
+        final boolean failed, attempted;
         Outgoing(String id, String peer, long group, String text) {
-            this(id,peer,group,text,false,"");
+            this(id,peer,group,text,false,"",false);
         }
-        Outgoing(String id, String peer, long group, String text, boolean failed, String asset) {
+        Outgoing(String id, String peer, long group, String text, boolean failed, String asset, boolean attempted) {
             this.id = id;
             this.peer = peer;
             this.group = group;
             this.text = text;
             this.failed = failed;
             this.asset = asset;
+            this.attempted = attempted;
         }
     }
 
@@ -38,7 +39,7 @@ final class ChatStore extends SQLiteOpenHelper {
         final List<Outgoing> outgoing = new ArrayList<>();
     }
 
-    ChatStore(Context context) { super(context, "chat-cache.db", null, 3); }
+    ChatStore(Context context) { super(context, "chat-cache.db", null, 4); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE events(scope TEXT NOT NULL,id INTEGER NOT NULL,frame TEXT NOT NULL,"
@@ -47,6 +48,7 @@ final class ChatStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE outbox(scope TEXT NOT NULL,intent TEXT NOT NULL,peer TEXT NOT NULL,"
                 + "room INTEGER NOT NULL,body TEXT NOT NULL,failed INTEGER NOT NULL DEFAULT 0,"
                 + "asset TEXT NOT NULL DEFAULT '',"
+                + "attempted INTEGER NOT NULL DEFAULT 0,"
                 + "PRIMARY KEY(scope,intent))");
         db.execSQL("CREATE TABLE drafts(scope TEXT NOT NULL,conversation TEXT NOT NULL,body TEXT NOT NULL,"
                 + "PRIMARY KEY(scope,conversation))");
@@ -56,6 +58,11 @@ final class ChatStore extends SQLiteOpenHelper {
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2) createHiddenTable(db);
         if (oldVersion < 3) db.execSQL("ALTER TABLE outbox ADD COLUMN asset TEXT NOT NULL DEFAULT ''");
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE outbox ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0");
+            // Older clients did not record whether an existing intent had been handed off.
+            db.execSQL("UPDATE outbox SET attempted=1");
+        }
     }
 
     private static void createHiddenTable(SQLiteDatabase db) {
@@ -80,21 +87,19 @@ final class ChatStore extends SQLiteOpenHelper {
         Map<String, InboxState> states = new LinkedHashMap<>();
         // One statement reads drafts and the outbox from a consistent snapshot.
         try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT conversation,body,NULL AS intent,'' AS peer,0 AS room,0 AS failed,"
-                        + "'' AS asset,0 AS position FROM drafts WHERE scope=? "
-                        + "UNION ALL SELECT NULL,body,intent,peer,room,failed,asset,rowid FROM outbox WHERE scope=? "
+                "SELECT NULL AS intent,'' AS peer,0 AS room,body,0 AS failed,"
+                        + "'' AS asset,0 AS attempted,conversation,0 AS position FROM drafts WHERE scope=? "
+                        + "UNION ALL SELECT intent,peer,room,body,failed,asset,attempted,NULL,rowid FROM outbox WHERE scope=? "
                         + "ORDER BY position", new String[]{scope, scope})) {
             while (rows.moveToNext()) {
-                String body = rows.getString(1);
-                if (rows.isNull(2)) {
+                if (rows.isNull(0)) {
+                    String body = rows.getString(3);
                     if (!body.trim().isEmpty())
-                        states.computeIfAbsent(rows.getString(0), key -> new InboxState()).draft = body;
+                        states.computeIfAbsent(rows.getString(7), key -> new InboxState()).draft = body;
                 } else {
-                    String peer = rows.getString(3);
-                    long group = rows.getLong(4);
-                    Outgoing item = new Outgoing(rows.getString(2), peer, group, body, rows.getInt(5) != 0,
-                            rows.getString(6));
-                    states.computeIfAbsent(conversation(peer, group), key -> new InboxState()).outgoing.add(item);
+                    Outgoing item = readOutgoing(rows);
+                    states.computeIfAbsent(conversation(item.peer, item.group), key -> new InboxState())
+                            .outgoing.add(item);
                 }
             }
         }
@@ -131,17 +136,33 @@ final class ChatStore extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
-        return new Outgoing(id,peer,group,text,false,asset);
+        return new Outgoing(id,peer,group,text,false,asset,false);
     }
 
     Outgoing next(String scope) {
         try (Cursor row = getReadableDatabase().rawQuery(
-                "SELECT intent,peer,room,body,asset FROM outbox WHERE scope=? AND failed=0 ORDER BY rowid LIMIT 1",
+                "SELECT intent,peer,room,body,failed,asset,attempted FROM outbox "
+                        + "WHERE scope=? AND failed=0 ORDER BY rowid LIMIT 1",
                 new String[]{scope})) {
-            return row.moveToFirst() ? new Outgoing(row.getString(0),row.getString(1),row.getLong(2),row.getString(3),
-                    false,row.getString(4))
-                    : null;
+            return row.moveToFirst() ? readOutgoing(row) : null;
         }
+    }
+
+    private static Outgoing readOutgoing(Cursor row) {
+        return new Outgoing(row.getString(0), row.getString(1), row.getLong(2), row.getString(3),
+                row.getInt(4) != 0, row.getString(5), row.getInt(6) != 0);
+    }
+
+    boolean beginAttempt(String scope, Outgoing item) {
+        ContentValues values = new ContentValues();
+        values.put("attempted", 1);
+        return getWritableDatabase().update("outbox", values, "scope=? AND intent=? AND failed=0",
+                new String[]{scope, item.id}) == 1;
+    }
+
+    boolean removeQueued(String scope, Outgoing item) {
+        return getWritableDatabase().delete("outbox", "scope=? AND intent=? AND attempted=?",
+                new String[]{scope, item.id, item.attempted ? "1" : "0"}) == 1;
     }
 
     void failed(String scope, Outgoing item) {
@@ -152,18 +173,19 @@ final class ChatStore extends SQLiteOpenHelper {
     List<Outgoing> queued(String scope, String peer, long group) {
         List<Outgoing> items = new ArrayList<>();
         try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT intent,body,failed,asset FROM outbox WHERE scope=? AND peer=? AND room=? ORDER BY rowid",
+                "SELECT intent,peer,room,body,failed,asset,attempted FROM outbox "
+                        + "WHERE scope=? AND peer=? AND room=? ORDER BY rowid",
                 new String[]{scope,peer,Long.toString(group)})) {
-            while (rows.moveToNext())
-                items.add(new Outgoing(rows.getString(0),peer,group,rows.getString(1),rows.getInt(2) != 0,
-                        rows.getString(3)));
+            while (rows.moveToNext()) items.add(readOutgoing(rows));
         }
         return items;
     }
 
-    void retry(String scope, Outgoing item) {
-        getWritableDatabase().execSQL("UPDATE outbox SET failed=0 WHERE scope=? AND intent=?",
-                new Object[]{scope,item.id});
+    boolean retry(String scope, Outgoing item) {
+        ContentValues values = new ContentValues();
+        values.put("failed", 0);
+        return getWritableDatabase().update("outbox", values, "scope=? AND intent=? AND failed=1",
+                new String[]{scope, item.id}) == 1;
     }
 
     long cursor(String scope) {

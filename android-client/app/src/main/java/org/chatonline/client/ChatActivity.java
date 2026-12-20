@@ -751,11 +751,12 @@ public final class ChatActivity extends Activity {
     }
 
     private String inboxSummary(ArrayList<InboxEntry> entries) {
-        int unread = 0, pending = 0, failed = 0, drafts = 0;
+        int unread = 0, pending = 0, unconfirmed = 0, failed = 0, drafts = 0;
         for (InboxEntry entry : entries) {
             unread += entry.unread();
             for (ChatStore.Outgoing item : entry.queued) {
                 if (item.failed) ++failed;
+                else if (item.attempted) ++unconfirmed;
                 else ++pending;
             }
             if (entry.hasDraft()) ++drafts;
@@ -763,6 +764,7 @@ public final class ChatActivity extends Activity {
         StringBuilder summary = new StringBuilder();
         if (unread > 0) summary.append(unread).append(" 条未读");
         if (pending > 0) appendSummary(summary,pending + " 条待发送");
+        if (unconfirmed > 0) appendSummary(summary,unconfirmed + " 条待确认");
         if (failed > 0) appendSummary(summary,failed + " 条发送失败");
         if (drafts > 0) appendSummary(summary,drafts + " 个草稿");
         return summary.length() == 0 ? "所有消息都已读" : summary.toString();
@@ -777,9 +779,12 @@ public final class ChatActivity extends Activity {
         if (entry.failed()) return reliableSend ? "发送失败 · 进入会话重试" : "发送失败 · 当前服务端不支持重试";
         if (entry.hasDraft()) return "草稿：" + entry.draft;
         if (entry.pending()) {
+            if (!reliableSend) return "已保留 · 当前服务端不支持发送待发消息";
             for (ChatStore.Outgoing item : entry.queued)
-                if (sendingItem != null && sendingItem.id.equals(item.id)) return "发送中…";
-            return reliableSend ? "待发送 · 网络恢复后自动发送" : "待发送 · 当前服务端不支持发送待发消息";
+                if (isSending(item)) return "发送中…";
+            for (ChatStore.Outgoing item : entry.queued)
+                if (item.attempted) return "结果待确认 · 将用原消息重试";
+            return "待发送 · 网络恢复后自动发送";
         }
         Message last = entry.last();
         if (last == null) return entry.isGroup() ? "暂无群消息" : "暂无消息";
@@ -2418,8 +2423,7 @@ public final class ChatActivity extends Activity {
             }
             if (item.uploading()) {
                 chatStore.queue(cacheScope(),item.peer,item.group,"附件：" + item.name,false,item.assetId);
-                sendOutbox();
-                refreshActiveTimeline();
+                if (!sendOutbox()) refreshActiveTimeline();
             } else {
                 downloadReady = item;
                 android.content.Intent save = new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
@@ -2455,23 +2459,66 @@ public final class ChatActivity extends Activity {
     }
 
     private void showOutbox(String peer, long group) {
+        String scope = cacheScope();
         try {
-            for (ChatStore.Outgoing item : chatStore.queued(cacheScope(),peer,group)) {
+            for (ChatStore.Outgoing item : chatStore.queued(scope,peer,group)) {
                 TextView body = ui.text(item.text,16,INK,false);
                 body.setTextIsSelectable(true);
                 ui.add(messages,body,10);
-                if (!reliableSend) ui.add(messages, ui.text("已保留 · 当前服务端不支持发送待发消息", 12, MUTED, false), 2);
-                else if (item.failed) ui.add(messages,ui.button("未发送 · 重试",false,v -> {
-                    chatStore.retry(cacheScope(),item);
-                    sendOutbox();
-                    refreshActiveTimeline();
-                }),2);
-                else ui.add(messages,ui.text(sendingItem != null && sendingItem.id.equals(item.id)
-                        ? "发送中…" : "等待发送",12,MUTED,false),2);
+                LinearLayout actions = ui.row();
+                TextView status = ui.text(outboxStatus(item), 12, item.failed ? ERROR : MUTED, false);
+                actions.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+                if (!isSending(item)) {
+                    if (reliableSend && item.failed)
+                        actions.addView(ui.button("重试", false, v -> retryQueued(scope, item)));
+                    Button remove = ui.button("移出", false, v -> confirmRemoveQueued(scope, item));
+                    remove.setContentDescription("移出这条待发消息");
+                    actions.addView(remove);
+                }
+                ui.add(messages, actions, 2);
             }
         } catch (android.database.SQLException e) {
             ui.add(messages,ui.text("无法读取待发消息",13,MUTED,false),4);
         }
+    }
+
+    private boolean isSending(ChatStore.Outgoing item) {
+        return sendingItem != null && sendingItem.id.equals(item.id);
+    }
+
+    private String outboxStatus(ChatStore.Outgoing item) {
+        if (isSending(item)) return "发送中…";
+        if (!reliableSend) return "已保留 · 当前服务端不支持发送待发消息";
+        if (item.failed) return "发送失败";
+        return item.attempted ? "结果待确认 · 将用原消息重试" : "等待发送";
+    }
+
+    private void retryQueued(String scope, ChatStore.Outgoing item) {
+        if (!reliableSend || !scope.equals(cacheScope()) || isSending(item)) return;
+        try {
+            if (chatStore.retry(scope, item) && sendOutbox()) return;
+            refreshActiveTimeline();
+        } catch (android.database.SQLException e) {
+            Toast.makeText(this,"无法重试待发消息",Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void confirmRemoveQueued(String scope, ChatStore.Outgoing item) {
+        String explanation = item.attempted
+                ? "这条消息可能已经提交。移出待发箱只会停止本机重试，不会撤回已发送的消息。"
+                : "这条消息尚未尝试发送，移出后不会自动发送。";
+        showDialog(new AlertDialog.Builder(this).setTitle("移出待发箱？").setMessage(explanation)
+                .setNegativeButton("保留", null).setPositiveButton("移出", (dialog, which) -> {
+                    if (!scope.equals(cacheScope())) return;
+                    try {
+                        if (isSending(item) || !chatStore.removeQueued(scope, item)) {
+                            Toast.makeText(this,"待发状态已变化，请重新查看",Toast.LENGTH_SHORT).show();
+                        }
+                        refreshActiveTimeline();
+                    } catch (android.database.SQLException e) {
+                        Toast.makeText(this,"无法移出待发消息",Toast.LENGTH_SHORT).show();
+                    }
+                }).create());
     }
 
     private void writeRequest(JSONObject frame) {
@@ -2496,8 +2543,7 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this,"无法在本机保存待发消息",Toast.LENGTH_LONG).show();
             return false;
         }
-        sendOutbox();
-        refreshActiveTimeline();
+        if (!sendOutbox()) refreshActiveTimeline();
         return true;
     }
 
@@ -2514,16 +2560,22 @@ public final class ChatActivity extends Activity {
     private boolean sendOutbox() {
         if (!reliableSend || connection == null || token.isEmpty() || pending != null) return false;
         try {
-            ChatStore.Outgoing item = chatStore.next(cacheScope());
+            String scope = cacheScope();
+            ChatStore.Outgoing item = chatStore.next(scope);
             if (item == null) return false;
-            writeRequest(outgoingFrame(item));
+            JSONObject frame = outgoingFrame(item);
+            // Persist the possible handoff before the connection's writer can submit the frame.
+            if (!chatStore.beginAttempt(scope, item)) return false;
+            writeRequest(frame);
             sendingItem = item;
             pending = Request.OUTBOX_SEND;
-            return true;
         } catch (JSONException | IllegalArgumentException | IllegalStateException | android.database.SQLException e) {
-            Toast.makeText(this,"待发消息尚未提交",Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,"暂时无法发送，消息仍保留在待发箱",Toast.LENGTH_SHORT).show();
+            refreshActiveTimeline();
             return false;
         }
+        refreshActiveTimeline();
+        return true;
     }
 
     private void finishOutbox(JSONObject frame) throws JSONException {
@@ -2532,21 +2584,24 @@ public final class ChatActivity extends Activity {
         if (item == null) return;
         String status = frame.optString("status");
         long id = frame.optLong("message_id");
-        if (id > 0 && ("queued".equals(status) || "offline".equals(status))) {
-            JSONObject event = json("event",item.group > 0 ? "group_message" : "message",
-                    "from",account,"to",item.peer,"text",item.text,"client_msg_id",item.id);
-            event.put("id",id);
-            event.put("group_id",item.group);
-            event.put("time",frame.optLong("time"));
-            if (frame.has("attachment")) event.put("attachment",frame.getJSONObject("attachment"));
-            chatStore.event(cacheScope(),event);
-            applyMessageEvent(event,false);
-        } else if ("busy".equals(status) || "unavailable".equals(status) || "unauthorized".equals(status)) {
-            Toast.makeText(this,"消息保留在待发箱：" + statusText(status),Toast.LENGTH_SHORT).show();
-            return; // The next heartbeat or login can retry.
-        } else {
-            chatStore.failed(cacheScope(),item);
-            Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+        try {
+            if (id > 0 && ("queued".equals(status) || "offline".equals(status))) {
+                JSONObject event = json("event",item.group > 0 ? "group_message" : "message",
+                        "from",account,"to",item.peer,"text",item.text,"client_msg_id",item.id);
+                event.put("id",id);
+                event.put("group_id",item.group);
+                event.put("time",frame.optLong("time"));
+                if (frame.has("attachment")) event.put("attachment",frame.getJSONObject("attachment"));
+                chatStore.event(cacheScope(),event);
+                applyMessageEvent(event,false);
+            } else if ("busy".equals(status) || "unavailable".equals(status) || "unauthorized".equals(status)) {
+                Toast.makeText(this,"消息保留在待发箱：" + statusText(status),Toast.LENGTH_SHORT).show();
+                return; // The next heartbeat or login can retry.
+            } else {
+                chatStore.failed(cacheScope(),item);
+                Toast.makeText(this,statusText(status),Toast.LENGTH_LONG).show();
+            }
+        } finally {
             refreshActiveTimeline();
         }
         heartbeatHandler.post(this::sendOutbox);
