@@ -33,4 +33,5 @@ jobs:
       - uses: android-actions/setup-android@v3
       - run: yes | sdkmanager --licenses >/dev/null || true
       - run: sdkmanager 'platforms;android-36'
-      - run: bash gradlew :app:assembleDebug :app:lintDebug
+      - run: bash gradlew :app:assembleDebug :app:lintDebug :app:assembleRelease :app:lintRelease
+      - run: test -f app/build/outputs/apk/release/app-release-unsigned.apk

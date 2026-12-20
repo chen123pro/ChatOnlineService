@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application' version '9.3.2'
 }
 
+def releaseSigning = providers.gradleProperty("chatReleaseSigning").getOrElse("false")
+if (!(releaseSigning in ["true", "false"])) {
+    throw new GradleException("chatReleaseSigning must be true or false.")
+}
+
 android {
     namespace = "org.chatonline.client"
     compileSdk = 36
@@ -9,8 +14,36 @@ android {
         applicationId = "org.chatonline.client"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "1.0.0-rc.1"
+    }
+
+    if (releaseSigning == "true") {
+        def variables = [
+            "CHAT_RELEASE_STORE_FILE",
+            "CHAT_RELEASE_STORE_PASSWORD",
+            "CHAT_RELEASE_KEY_ALIAS",
+            "CHAT_RELEASE_KEY_PASSWORD",
+        ]
+        def credentials = variables.collectEntries { name ->
+            [(name): providers.environmentVariable(name).orNull]
+        }
+        def missing = variables.findAll { name -> !credentials[name]?.trim() }
+        if (!missing.isEmpty()) {
+            throw new GradleException("Release signing is missing: ${missing.join(', ')}")
+        }
+
+        def keystore = rootProject.file(credentials["CHAT_RELEASE_STORE_FILE"])
+        if (!keystore.isFile()) {
+            throw new GradleException("CHAT_RELEASE_STORE_FILE must point to an existing keystore file.")
+        }
+        def releaseConfig = signingConfigs.create("release") {
+            storeFile = keystore
+            storePassword = credentials["CHAT_RELEASE_STORE_PASSWORD"]
+            keyAlias = credentials["CHAT_RELEASE_KEY_ALIAS"]
+            keyPassword = credentials["CHAT_RELEASE_KEY_PASSWORD"]
+        }
+        buildTypes.getByName("release").signingConfig = releaseConfig
     }
 }
 

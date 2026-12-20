@@ -17,4 +17,27 @@
 
 正式构建使用系统信任链，不跳过证书校验。内网测试如使用私有 CA，可在测试设备安装该 CA 的**公钥证书**；只有 debug 构建额外信任用户安装的 CA，仍然校验服务器 IP。不要把服务端私钥复制到手机。
 
+## 发布候选构建与升级
+
+Android 发布候选为 `1.0.0-rc.1`（`versionCode 4`），包名仍是 `org.chatonline.client`。普通 `:app:assembleRelease` 生成 `app/build/outputs/apk/release/app-release-unsigned.apk`，不能直接安装。CI 检查 Debug 和未签名 Release，不需要发布密钥。
+
+生成可安装的正式签名包时，由本地安全存储或 CI Secret 注入以下环境变量，不要写入仓库，也不要作为命令行参数传入：
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `CHAT_RELEASE_STORE_FILE` | 发布 keystore 的绝对路径 |
+| `CHAT_RELEASE_STORE_PASSWORD` | keystore 密码 |
+| `CHAT_RELEASE_KEY_ALIAS` | 发布密钥别名 |
+| `CHAT_RELEASE_KEY_PASSWORD` | 发布密钥密码 |
+
+在 Android 工程目录运行：
+
+```powershell
+.\gradlew.bat :app:assembleRelease -PchatReleaseSigning=true --no-configuration-cache
+```
+
+Linux 上将 `.\gradlew.bat` 替换为 `./gradlew`。开启签名后，任何缺失的配置都会使构建失败，不会退回调试签名或静默生成未签名包。构建结果为 `app/build/outputs/apk/release/app-release.apk`；发布前使用 Android SDK 的 `apksigner verify --print-certs` 检查证书指纹。
+
+覆盖安装要求包名不变、使用与已安装版本相同的发布签名，并提高版本号。已安装的 Debug 包通常不能被正式签名 APK 直接覆盖，卸载又会清除本地数据；不要通过卸载来代替升级验收。请在测试设备上用同一签名先装旧版，留存草稿和待发消息，再覆盖安装候选包，检查数据是否仍在，随后再做真机收发回归。
+
 协议及错误码见 [协议说明](../docs/protocol.md)。
