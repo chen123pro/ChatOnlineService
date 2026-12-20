@@ -197,6 +197,43 @@ class ServiceTest(unittest.TestCase):
                 downloaded.extend(base64.b64decode(part["data"]))
             self.assertEqual(downloaded, data)
 
+    def test_sync_advances_past_removed_group_messages(self):
+        capabilities = ["rid", "idempotent_send", "account_sync"]
+
+        with self.server(), contextlib.ExitStack() as clients:
+            alice = Client(self.address, self.tls)
+            clients.callback(alice.close)
+            bob = Client(self.address, self.tls)
+            clients.callback(bob.close)
+            for client, user in ((alice, "alice"), (bob, "bob")):
+                self.assertEqual(client.call(op="register", user=user, password=PASSWORD)["status"], "ok")
+            alice_token = alice.call(op="login", user="alice", password=PASSWORD,
+                                     capabilities=capabilities)["token"]
+            bob.call(op="login", user="bob", password=PASSWORD, capabilities=capabilities)
+            group_id = alice.call(op="group_create", token=alice_token, name="cursor test")["group_id"]
+            self.assertEqual(alice.call(op="group_add", token=alice_token, group_id=group_id,
+                                        user="bob")["status"], "ok")
+            bob.close()
+
+            direct = alice.call(op="send", token=alice_token, to="bob", text="visible")
+            self.assertEqual(direct["status"], "queued")
+            group = alice.call(op="group_send", token=alice_token, group_id=group_id, text="restricted")
+            self.assertEqual(group["status"], "queued")
+            self.assertEqual(alice.call(op="group_remove", token=alice_token, group_id=group_id,
+                                        user="bob")["status"], "ok")
+
+            recovered = Client(self.address, self.tls)
+            clients.callback(recovered.close)
+            bob_token = recovered.call(op="login", user="bob", password=PASSWORD,
+                                       capabilities=capabilities)["token"]
+            page = recovered.call(op="sync", token=bob_token, rid=1, after_cursor=0)
+            self.assertEqual([event["id"] for event in page["events"]], [direct["message_id"]])
+            self.assertEqual(page["next_cursor"], group["message_id"])
+            tail = recovered.call(op="sync", token=bob_token, rid=2,
+                                  after_cursor=page["next_cursor"])
+            self.assertEqual(tail["events"], [])
+            self.assertEqual(tail["next_cursor"], page["next_cursor"])
+
     def test_restore_and_upgrade_legacy_database(self):
         with self.server(), contextlib.ExitStack() as clients:
             alice = Client(self.address, self.tls)

@@ -436,25 +436,28 @@ void Session::request(const json& doc) {
             auto limit = integer_field(doc,"limit",30);
             if (after < 0 || limit < 1) { reply("invalid_request"); return; }
             const auto page_limit = static_cast<unsigned>(std::min<std::int64_t>(limit,30));
-            const auto history = server_.sync(user_, after, page_limit + 1);
-            Json response{{"status","ok"},{"events",Json::array()},{"has_more",false},{"next_cursor",after}};
+            const auto page = server_.sync(user_, after, page_limit);
+            Json response{{"status","ok"},{"events",Json::array()},{"has_more",page.has_more},
+                          {"next_cursor",page.next_cursor}};
             auto& events = response["events"];
             std::size_t bytes = 256;
-            for (const auto& message : history) {
+            bool truncated = false;
+            for (const auto& message : page.messages) {
                 auto row = message_row(message);
                 row["event"] = message.retracted_id ? "retracted" : (message.group_id ? "group_message" : "message");
                 if (message.retracted_id) row["target_id"] = message.retracted_id;
                 if (message.group_id) row["group_id"] = message.group_id;
                 else row["to"] = message.recipient;
                 bytes += row.dump().size() + 1;
-                if (events.size() == page_limit || bytes > 12 * 1024) {
+                if (bytes > 12 * 1024) {
                     response["has_more"] = true;
+                    response["next_cursor"] = events.empty() ? after : events.back()["id"];
+                    truncated = true;
                     break;
                 }
                 events.push_back(std::move(row));
-                response["next_cursor"] = message.id;
             }
-            if (events.empty() && !history.empty()) { reply("frame_too_large"); return; }
+            if (truncated && events.empty()) { reply("frame_too_large"); return; }
             reply(response);
             return;
         }

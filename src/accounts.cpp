@@ -463,9 +463,13 @@ std::vector<ChatMessage> list_chat_messages(const std::string& path, const std::
     return result;
 }
 
-std::vector<ChatMessage> sync_chat(const std::string& path, const std::string& user,
-                                   std::int64_t after, unsigned limit) {
+SyncPage sync_chat(const std::string& path, const std::string& user,
+                   std::int64_t after, unsigned limit) {
     auto db = connect(path, SQLITE_OPEN_READONLY);
+    auto latest = prepare(db.get(), "SELECT COALESCE(MAX(id),?1) FROM chat_messages WHERE id>?1");
+    sqlite3_bind_int64(latest.get(), 1, after);
+    if (sqlite3_step(latest.get()) != SQLITE_ROW) throw std::runtime_error("sync cursor lookup failed");
+    const auto latest_id = sqlite3_column_int64(latest.get(), 0);
     auto stmt = prepare(db.get(),
         "SELECT m.id,m.group_id,m.created_at,m.sender,m.text,m.recipient,COALESCE(i.intent,''),"
         "EXISTS(SELECT 1 FROM retractions r WHERE r.original_id=m.id),COALESCE(mark.original_id,0),"
@@ -473,17 +477,24 @@ std::vector<ChatMessage> sync_chat(const std::string& path, const std::string& u
         "FROM chat_messages m LEFT JOIN message_intents i ON i.message_id=m.id AND i.sender=?1 "
         "LEFT JOIN retractions mark ON mark.marker_id=m.id "
         "LEFT JOIN message_assets ma ON ma.message_id=m.id LEFT JOIN assets a ON a.id=ma.asset_id "
-        "WHERE m.id>?2 AND (EXISTS(SELECT 1 FROM message_audience a WHERE a.account=?1 AND a.message_id=m.id) "
-        "OR (NOT EXISTS(SELECT 1 FROM indexed_messages x WHERE x.message_id=m.id) AND "
-        "(m.sender=?1 OR m.recipient=?1 OR m.group_id>0))) AND "
-        "(m.group_id=0 OR (EXISTS(SELECT 1 FROM group_members g WHERE g.group_id=m.group_id AND g.user=?1) "
+        "WHERE m.id>?2 AND ((m.group_id=0 AND (EXISTS(SELECT 1 FROM message_audience a "
+        "WHERE a.account=?1 AND a.message_id=m.id) OR "
+        "(NOT EXISTS(SELECT 1 FROM indexed_messages x WHERE x.message_id=m.id) "
+        "AND (m.sender=?1 OR m.recipient=?1)))) OR "
+        "(m.group_id>0 AND EXISTS(SELECT 1 FROM group_members g WHERE g.group_id=m.group_id AND g.user=?1) "
         "AND COALESCE(mark.original_id,m.id)>COALESCE((SELECT after_id FROM group_join_boundary "
         "WHERE group_id=m.group_id AND user=?1),0))) "
         "ORDER BY m.id LIMIT ?3");
     bind_text(stmt.get(), 1, user);
     sqlite3_bind_int64(stmt.get(), 2, after);
-    sqlite3_bind_int(stmt.get(), 3, static_cast<int>(std::min(limit, 100u)));
-    return read_messages(stmt.get());
+    sqlite3_bind_int(stmt.get(), 3, static_cast<int>(std::min(limit + 1, 100u)));
+    auto messages = read_messages(stmt.get());
+    const bool more = messages.size() > limit;
+    if (more) messages.pop_back();
+    auto next_cursor = after;
+    if (!messages.empty()) next_cursor = messages.back().id;
+    if (!more) next_cursor = latest_id;
+    return {std::move(messages), next_cursor, more};
 }
 
 Receipt load_receipt(const std::string& path, const std::string& user, const std::string& peer) {

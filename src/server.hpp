@@ -45,7 +45,7 @@ public:
     AssetRead download(const std::string& user,std::int64_t message_id,std::int64_t offset);
     std::vector<ChatMessage> chat_history(const std::string& user, const std::string& peer,
                                           std::int64_t group_id, unsigned limit, std::int64_t before);
-    std::vector<ChatMessage> sync(const std::string& user, std::int64_t after, unsigned limit);
+    SyncPage sync(const std::string& user, std::int64_t after, unsigned limit);
     Receipt receipt(const std::string& user, const std::string& peer);
     std::vector<ReceiptSnapshot> receipts(const std::string& user, const std::string& after);
     bool update_receipt(const std::string& user, const std::string& peer, std::int64_t id, bool read);

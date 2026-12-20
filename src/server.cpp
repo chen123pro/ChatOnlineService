@@ -256,7 +256,7 @@ std::vector<ChatMessage> Server::chat_history(const std::string& user, const std
     return ::list_chat_messages(config_.accounts_db, user, peer, group_id, limit, before);
 }
 
-std::vector<ChatMessage> Server::sync(const std::string& user, std::int64_t after, unsigned limit) {
+SyncPage Server::sync(const std::string& user, std::int64_t after, unsigned limit) {
     return sync_chat(config_.accounts_db, user, after, limit);
 }
 

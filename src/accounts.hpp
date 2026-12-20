@@ -69,6 +69,11 @@ struct ChatMessage {
     std::string asset_name;
     std::int64_t asset_size = 0;
 };
+struct SyncPage {
+    std::vector<ChatMessage> messages;
+    std::int64_t next_cursor = 0;
+    bool has_more = false;
+};
 struct SendResult {
     std::string status;
     std::int64_t id = 0;
@@ -90,8 +95,8 @@ struct AssetRead { bool found = false; std::int64_t size = 0; std::string bytes;
 AssetRead download_asset_chunk(const std::string& path, const std::string& user,
                                 std::int64_t message_id, std::int64_t offset);
 void clear_delivered(const std::string& path, const std::string& recipient, std::int64_t message_id);
-std::vector<ChatMessage> sync_chat(const std::string& path, const std::string& user,
-                                   std::int64_t after, unsigned limit);
+SyncPage sync_chat(const std::string& path, const std::string& user,
+                   std::int64_t after, unsigned limit);
 struct Receipt {
     std::int64_t received = 0;
     std::int64_t read = 0;
