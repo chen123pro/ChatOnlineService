@@ -13,7 +13,7 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 包含 GoogleTest 单元测试、备份工具测试和 Python TLS 集成测试。集成测试使用临时证书、临时数据库和本机网卡上的临时端口，不需要正式部署配置；其中包含在线备份后启动独立数据库副本，以及旧库恢复后升级两项演练。多网卡或无默认路由时，用 `CHAT_TEST_IP=<本机真实IPv4> ctest --test-dir build --output-on-failure` 指定测试网卡。只构建服务端时可传 `-DBUILD_TESTING=OFF`，无需 GoogleTest 和 Python；备份工具运行时仍需要 Python 3（标准库即可）。
+CTest 包含 GoogleTest 单元测试、备份工具测试、Python TLS 集成测试和小规模负载冒烟测试。TLS 测试使用临时证书、临时数据库和本机网卡上的临时端口，不需要正式部署配置；其中包含在线备份后启动独立数据库副本，以及旧库恢复后升级两项演练。多网卡或无默认路由时，用 `CHAT_TEST_IP=<本机真实IPv4> ctest --test-dir build --output-on-failure` 指定测试网卡。只构建服务端时可传 `-DBUILD_TESTING=OFF`，无需 GoogleTest 和 Python；备份工具运行时仍需要 Python 3（标准库即可）。
 
 ## 安装和配置
 
@@ -65,5 +65,18 @@ sudo -u chat-online /usr/local/bin/chat-online-db restore "$backup" /var/lib/cha
 - **在线备份**：使用 SQLite Backup API 生成包含已提交 WAL 数据的独立数据库文件，包含账号、历史、附件、发送意图、撤回和回执；不需要复制 `-wal` 或 `-shm`。工具通过完整性检查后才发布文件，在 Linux 上新文件权限为 0600。目标目录须已存在并支持硬链接；如果目标文件或 SQLite 伴生文件已存在，工具拒绝写入。
 - **恢复演练**：使用独立配置、不同端口和恢复后的新数据库路径启动服务。验证登录、好友、群组、历史、撤回、附件和旧发送标识重试。备份保留原样；启动新版服务迁移的是恢复副本，不是备份文件。
 - **正式升级与回退**：先演练，再停止旧实例写入并做一份停服快照；然后部署新版服务端，启动并核对数据后再升级 Android。服务启动时创建缺失表及待取历史引用列，旧客户端可继续使用未扩展的 v1。需要切换恢复库时，先停服务并保留现库，然后修改配置的 `accounts_db` 指向验证过的新文件；不要覆盖旧路径。旧快照不包含备份后写入的新消息，已使用附件或撤回后优先前滚。
+
+### 本机负载演练
+
+在目标型号机器上使用待发布的 Linux 二进制，从仓库根目录运行：
+
+```sh
+python3 tests/load_rehearsal.py build/chat-server --clients 8 --messages 80 \
+  --idle-seconds 5 --attachment-kib 128 > load-report.json
+```
+
+脚本启动自己的 TLS 服务进程，只使用临时端口、证书、账号和数据库。不指定目标服务器；如需选择本机网卡，沿用 `CHAT_TEST_IP`。客户端数为 2–8，初次注册、登录和集中重连都遵守现有单 IP 鉴权限制。
+
+报告包含空闲后并发 ping、环形并发私聊、群发扇出、附件上传与下载，以及离线后的分页补拉。每个阶段记录总用时、吞吐量、样本数和 p50/p95/p99 延迟；私聊和群发的延迟是**发送确认**，收件正确性另按消息 ID、顺序和内容核对。重连延迟从建立 TLS 连接计至补拉完成，不含提前造出的离线消息。发现错误时保留已完成阶段，标明失败阶段并以非零状态退出。记录机器配置、系统版本、提交号和参数后再比较结果；此演练用于回归对比，不代表生产容量或跨网延迟。
 
 正式发布仍需单独的 Android 发布签名、真机验收和目标机负载记录。调试 APK 用于联调；证书与签名密钥不进入 Git。

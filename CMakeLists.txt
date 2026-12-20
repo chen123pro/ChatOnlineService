@@ -36,5 +36,9 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:chat-server>)
     add_test(NAME chat-db-tool COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/db_tool.py)
+    add_test(NAME chat-load-smoke COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/load_rehearsal.py $<TARGET_FILE:chat-server>
+        --clients 4 --messages 9 --idle-seconds 0 --attachment-kib 8)
     set_tests_properties(chat-integration PROPERTIES TIMEOUT 180)
+    set_tests_properties(chat-load-smoke PROPERTIES TIMEOUT 90)
 endif()

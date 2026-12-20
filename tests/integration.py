@@ -2,19 +2,16 @@
 import base64
 import contextlib
 import json
-import os
 import select
-import signal
-import socket
 import sqlite3
-import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections import deque
 from pathlib import Path
+
+from local_service import Client, LocalService
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 DB_TOOL = Path(__file__).resolve().parents[1] / "scripts" / "chat-online-db.py"
@@ -22,85 +19,19 @@ PASSWORD = "integration-password-only"
 TEXT = "只有指定用户应收到这条消息"
 
 
-class Client:
-    def __init__(self, address, tls):
-        self.sock = tls.wrap_socket(socket.create_connection(address, 8), server_hostname=address[0])
-        self.frames = self.sock.makefile("rb")
-        self.events = deque()
-
-    def send(self, **fields):
-        self.sock.sendall(json.dumps(fields).encode() + b"\n")
-
-    def read_frame(self):
-        return json.loads(self.frames.readline())
-
-    def recv(self):
-        return self.events.popleft() if self.events else self.read_frame()
-
-    def call(self, **fields):
-        self.send(**fields)
-        while True:
-            frame = self.read_frame()
-            if "event" not in frame:
-                return frame
-            self.events.append(frame)
-
-    def close(self):
-        self.frames.close()
-        self.sock.close()
-
-
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)
-        ip = os.environ.get("CHAT_TEST_IP")
-        if not ip:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                # UDP connect selects an interface without transmitting a packet.
-                probe.connect(("192.0.2.1", 9))
-                ip = probe.getsockname()[0]
-        with socket.socket() as probe:
-            probe.bind((ip, 0))
-            self.address = probe.getsockname()
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=integration", "-addext", "subjectAltName=IP:" + ip,
-                        "-out", "cert.pem", "-keyout", "key.pem"], cwd=self.path, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.cfg = dict(listen_ip=ip, listen_port=self.address[1], tls_certificate="cert.pem",
-                        tls_private_key="key.pem", accounts_db="test.db", log_level="debug", max_connections=16)
-        self.file = self.path / "server.json"
-        self.tls = ssl.create_default_context(cafile=str(self.path / "cert.pem"))
+        self.fixture = LocalService(self.path, max_connections=16, log_level="debug")
+        self.address = self.fixture.address
+        self.cfg = self.fixture.cfg
+        self.file = self.fixture.file
+        self.tls = self.fixture.tls
 
-    @contextlib.contextmanager
     def server(self):
-        self.file.write_text(json.dumps(self.cfg))
-        with (self.path / "events").open("a") as logs:
-            proc = subprocess.Popen([BINARY, self.file], stderr=logs)
-            try:
-                end = time.monotonic() + 10
-                while time.monotonic() < end:
-                    if proc.poll() is not None:
-                        self.fail("server failed: " + (self.path / "events").read_text())
-                    try:
-                        with socket.create_connection(self.address, .3):
-                            break
-                    except OSError:
-                        time.sleep(.05)
-                else:
-                    self.fail("server did not start")
-                yield
-            finally:
-                if proc.poll() is None:
-                    proc.send_signal(signal.SIGTERM)
-                try:
-                    proc.wait(10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                    raise
-                self.assertEqual(proc.returncode, 0)
+        return self.fixture.running(BINARY)
 
     def database_tool(self, operation, source, destination):
         result = subprocess.run(
