@@ -48,10 +48,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -73,6 +76,27 @@ public final class ChatActivity extends Activity {
     private static final ExecutorService CREDENTIAL_IO = Executors.newSingleThreadExecutor();
 
     private enum Screen { CONNECT, AUTH, INBOX, CONTACTS, DISCOVER, ME, CHAT, GROUP_CHAT }
+    private enum InboxFilter {
+        ALL("全部", "暂无会话"),
+        UNREAD("未读", "没有未读会话"),
+        ATTENTION("待处理", "没有待处理会话");
+
+        final String label, empty;
+
+        InboxFilter(String label, String empty) {
+            this.label = label;
+            this.empty = empty;
+        }
+
+        boolean includes(InboxEntry entry) {
+            switch (this) {
+                case UNREAD: return entry.unread() > 0;
+                case ATTENTION: return entry.hasDraft() || !entry.queued.isEmpty();
+                default: return true;
+            }
+        }
+    }
+
     private enum Request { REGISTER, LOGIN, SEND, PING, CHANGE_PASSWORD,
         FRIEND_ADD, FRIEND_REQUEST, FRIEND_REQUESTS, FRIEND_ACCEPT, FRIEND_REJECT,
         FRIEND_REMOVE, FRIENDS, GROUP_CREATE, GROUP_ADD, GROUP_REMOVE, GROUPS, GROUP_SEND,
@@ -156,6 +180,7 @@ public final class ChatActivity extends Activity {
     private static final class InboxEntry {
         final Conversation conversation;
         final GroupConversation group;
+        final String key;
         final String draft;
         final List<ChatStore.Outgoing> queued;
         final long activity;
@@ -163,6 +188,7 @@ public final class ChatActivity extends Activity {
         InboxEntry(Conversation conversation, GroupConversation group, ChatStore.InboxState local, String fallback) {
             this.conversation = conversation;
             this.group = group;
+            this.key = group == null ? ChatStore.conversation(conversation.user, 0) : ChatStore.conversation("", group.id);
             this.draft = local == null ? fallback : local.draft;
             this.queued = local == null ? Collections.emptyList() : local.outgoing;
             Message last = last();
@@ -189,7 +215,7 @@ public final class ChatActivity extends Activity {
 
         boolean hasDraft() { return !draft.trim().isEmpty(); }
 
-        boolean needsAttention() { return unread() > 0 || failed() || pending() || hasDraft(); }
+        boolean needsAttention() { return unread() > 0 || !queued.isEmpty() || hasDraft(); }
     }
 
     private final Map<String, Conversation> conversations = new LinkedHashMap<>();
@@ -198,11 +224,16 @@ public final class ChatActivity extends Activity {
     private final java.util.Set<String> contacts = new java.util.LinkedHashSet<>();
     private final java.util.Set<Long> rooms = new java.util.LinkedHashSet<>();
     private final Map<Long,Long> roomStarts = new LinkedHashMap<>();
+    private final Set<String> pinnedConversations = new LinkedHashSet<>();
+    private final Map<InboxFilter, Button> inboxFilters = new EnumMap<>(InboxFilter.class);
+    private InboxFilter inboxFilter = InboxFilter.ALL;
+    private String inboxQuery = "";
     private java.util.Set<Long> hiddenMessages = new java.util.HashSet<>();
     private ChatUi ui;
     private RememberedLogin rememberedLogin;
     private RememberedLogin.Entry remembered;
     private LinearLayout page, inbox, messages;
+    private ScrollView inboxScroll;
     private TimelinePane timelinePane;
     private EditText username, password, composer, conversationSearch;
     private CheckBox rememberPassword;
@@ -287,11 +318,13 @@ public final class ChatActivity extends Activity {
         screen = next;
         page.removeAllViews();
         page.requestFocus();
-        username = password = composer = null;
+        username = password = composer = conversationSearch = null;
         rememberPassword = null;
         primary = secondary = send = null;
         notice = chatNotice = friendRequestSummary = null;
         inbox = messages = null;
+        inboxScroll = null;
+        inboxFilters.clear();
         timelinePane = null;
         switch (screen) {
             case CONNECT: buildEntry(false); break;
@@ -514,29 +547,66 @@ public final class ChatActivity extends Activity {
 
         LinearLayout tools = ui.row();
         ui.pad(tools, 20, 14, 20, 10);
-        TextView section = ui.text("全部会话", 16, MUTED, true);
-        tools.addView(section, new LinearLayout.LayoutParams(0, -2, 1));
+        tools.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         tools.addView(ui.button("好友", false, v -> showFriendsMenu()));
         tools.addView(ui.button("群组", false, v -> showGroupsMenu()));
         tools.addView(ui.button("＋ 新建私聊", true, v -> newConversation()));
         ui.add(page, tools, 0);
 
-        conversationSearch = ui.input("搜索会话或群组", USER_INPUT);
+        conversationSearch = ui.input("搜索会话、草稿或待发消息", USER_INPUT);
+        conversationSearch.setText(inboxQuery);
         LinearLayout.LayoutParams searchSize = new LinearLayout.LayoutParams(-1, -2);
         searchSize.setMargins(ui.dp(20), ui.dp(2), ui.dp(20), ui.dp(8));
         page.addView(conversationSearch, searchSize);
         conversationSearch.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
-            public void onTextChanged(CharSequence text, int start, int before, int count) { refreshInbox(); }
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+                if (screen != Screen.INBOX) return;
+                inboxQuery = text.toString();
+                refreshFilteredInbox();
+            }
             public void afterTextChanged(Editable text) { }
         });
 
-        ScrollView scroll = new ScrollView(this);
+        LinearLayout filters = ui.row();
+        ui.pad(filters, 20, 0, 20, 6);
+        for (InboxFilter filter : InboxFilter.values()) {
+            Button button = ui.button(filter.label, false, v -> {
+                if (inboxFilter == filter) return;
+                inboxFilter = filter;
+                styleInboxFilters();
+                refreshFilteredInbox();
+            });
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, -2, 1);
+            if (filter != InboxFilter.ALL) size.setMarginStart(ui.dp(8));
+            filters.addView(button, size);
+            inboxFilters.put(filter, button);
+        }
+        styleInboxFilters();
+        ui.add(page, filters, 0);
+
+        inboxScroll = new ScrollView(this);
         inbox = ui.column();
         ui.pad(inbox, 20, 0, 20, 18);
-        scroll.addView(inbox, new ScrollView.LayoutParams(-1, -2));
-        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        inboxScroll.addView(inbox, new ScrollView.LayoutParams(-1, -2));
+        page.addView(inboxScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addBottomNav(Screen.INBOX);
+        refreshInbox();
+    }
+
+    private void styleInboxFilters() {
+        for (Map.Entry<InboxFilter, Button> entry : inboxFilters.entrySet()) {
+            boolean selected = entry.getKey() == inboxFilter;
+            Button button = entry.getValue();
+            button.setSelected(selected);
+            button.setTextColor(selected ? WHITE : FOREST);
+            button.setBackground(ui.ripple(selected ? FOREST : MINT, 14, 0));
+        }
+    }
+
+    private void refreshFilteredInbox() {
+        if (inboxScroll == null) return;
+        inboxScroll.scrollTo(0, 0);
         refreshInbox();
     }
 
@@ -674,9 +744,11 @@ public final class ChatActivity extends Activity {
 
     private void refreshInbox() {
         inbox.removeAllViews();
-        String query = conversationSearch == null ? "" : value(conversationSearch).trim().toLowerCase(java.util.Locale.ROOT);
+        String query = inboxQuery.trim().toLowerCase(java.util.Locale.ROOT);
         ArrayList<InboxEntry> ordered = inboxEntries(readInboxState());
         ordered.sort((left, right) -> {
+            int pin = Boolean.compare(pinnedConversations.contains(right.key), pinnedConversations.contains(left.key));
+            if (pin != 0) return pin;
             int activity = Long.compare(right.activity, left.activity);
             if (activity != 0) return activity;
             int attention = Boolean.compare(right.needsAttention(), left.needsAttention());
@@ -686,6 +758,7 @@ public final class ChatActivity extends Activity {
         if (inboxSummary != null) inboxSummary.setText(inboxSummary(ordered));
         int visible = 0;
         for (InboxEntry entry : ordered) {
+            if (!inboxFilter.includes(entry)) continue;
             if (!query.isEmpty() && !matchesInbox(entry, query)) continue;
             ui.add(inbox, entry.isGroup() ? groupRow(entry) : conversationRow(entry), 8);
             visible++;
@@ -695,8 +768,10 @@ public final class ChatActivity extends Activity {
             ui.pad(empty, 18, 20, 18, 20);
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
             empty.setBackground(ui.rounded(WHITE, 18, LINE));
-            ui.add(empty, ui.text(ordered.isEmpty() ? "暂无会话" : "没有找到匹配的会话", 18, INK, true), 0);
-            ui.add(empty, ui.text(ordered.isEmpty() ? "开始一段私聊，或打开聊天室" : "请尝试搜索其他关键词", 14, MUTED, false), 7);
+            String label = ordered.isEmpty() ? InboxFilter.ALL.empty
+                    : query.isEmpty() ? inboxFilter.empty : "没有找到匹配的会话";
+            ui.add(empty, ui.text(label, 18, INK, true), 0);
+            if (ordered.isEmpty()) ui.add(empty, ui.text("开始一段私聊，或打开聊天室", 14, MUTED, false), 7);
             ui.add(inbox, empty, 10);
         }
     }
@@ -714,22 +789,21 @@ public final class ChatActivity extends Activity {
         for (Conversation thread : conversations.values()) {
             ChatStore.InboxState saved = local == null ? null : local.get(ChatStore.conversation(thread.user, 0));
             InboxEntry entry = new InboxEntry(thread, null, saved, local == null ? thread.draft : "");
-            if (entry.last() != null || entry.needsAttention()) entries.add(entry);
+            if (pinnedConversations.contains(entry.key) || entry.last() != null || entry.needsAttention()) entries.add(entry);
         }
         for (GroupConversation group : groupConversations.values()) {
             if (accountSync && !rooms.contains(group.id)) continue;
             InboxEntry entry = groupInboxEntry(group, local);
-            if (entry.last() != null || entry.needsAttention()) entries.add(entry);
+            if (pinnedConversations.contains(entry.key) || entry.last() != null || entry.needsAttention()) entries.add(entry);
         }
-        if (local != null) {
-            for (Map.Entry<String, ChatStore.InboxState> saved : local.entrySet()) {
-                String key = saved.getKey();
-                if (!key.startsWith("d:")) continue;
-                String peer = key.substring(2);
-                if (USERNAME.matcher(peer).matches() && !conversations.containsKey(peer)) {
-                    // Leave recovered rows out of the bounded live conversation map until opened.
-                    entries.add(new InboxEntry(new Conversation(peer), null, saved.getValue(), ""));
-                }
+        Set<String> cachedKeys = new LinkedHashSet<>(pinnedConversations);
+        if (local != null) cachedKeys.addAll(local.keySet());
+        for (String key : cachedKeys) {
+            if (!key.startsWith("d:")) continue;
+            String peer = key.substring(2);
+            if (USERNAME.matcher(peer).matches() && !conversations.containsKey(peer)) {
+                // Leave recovered rows out of the bounded live conversation map until opened.
+                entries.add(new InboxEntry(new Conversation(peer), null, local == null ? null : local.get(key), ""));
             }
         }
         return entries;
@@ -811,6 +885,7 @@ public final class ChatActivity extends Activity {
         ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
+        if (pinnedConversations.contains(entry.key)) end.addView(ui.text("置顶", 12, ACCENT, true));
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
         if (thread.unread > 0) {
             String count = thread.unread > 99 ? "99+" : String.valueOf(thread.unread);
@@ -823,6 +898,7 @@ public final class ChatActivity extends Activity {
         row.addView(end);
         row.setFocusable(true);
         row.setOnClickListener(v -> openChat(thread(thread.user)));
+        row.setOnLongClickListener(v -> showPinMenu(entry));
         return row;
     }
 
@@ -842,6 +918,7 @@ public final class ChatActivity extends Activity {
         ui.add(info, preview(entrySummary(entry), 14, entrySummaryColor(entry), entry.needsAttention()), 2);
         LinearLayout end = ui.column();
         end.setGravity(Gravity.END);
+        if (pinnedConversations.contains(entry.key)) end.addView(ui.text("置顶", 12, ACCENT, true));
         if (last != null) end.addView(ui.text(time(last), 12, MUTED, false));
         if (group.unread > 0) {
             String count = group.unread > 99 ? "99+" : String.valueOf(group.unread);
@@ -854,7 +931,29 @@ public final class ChatActivity extends Activity {
         row.addView(end);
         row.setFocusable(true);
         row.setOnClickListener(v -> openGroup(group.id, group.name));
+        row.setOnLongClickListener(v -> showPinMenu(entry));
         return row;
+    }
+
+    private boolean showPinMenu(InboxEntry entry) {
+        String scope = cacheScope();
+        String key = entry.key;
+        boolean pin = !pinnedConversations.contains(key);
+        showDialog(new AlertDialog.Builder(this).setTitle(entry.title())
+                .setItems(new String[]{pin ? "置顶会话" : "取消置顶"}, (dialog, which) -> {
+                    if (!scope.equals(cacheScope()) ||
+                            (entry.isGroup() && accountSync && !rooms.contains(entry.group.id))) return;
+                    try {
+                        chatStore.pin(scope, key, pin);
+                        if (pin) pinnedConversations.add(key);
+                        else pinnedConversations.remove(key);
+                        if (screen == Screen.INBOX) refreshFilteredInbox();
+                        else if (screen == Screen.DISCOVER) show(Screen.DISCOVER);
+                    } catch (android.database.SQLException e) {
+                        Toast.makeText(this,"无法保存置顶设置",Toast.LENGTH_SHORT).show();
+                    }
+                }).create());
+        return true;
     }
 
     private TextView preview(String value, int size, int color, boolean strong) {
@@ -3033,8 +3132,14 @@ public final class ChatActivity extends Activity {
                     }
                     remembered = null;
                     if (password != null) password.setText("");
-                    if (!resumed) show(Screen.INBOX);
-                    else refreshActiveTimeline();
+                    if (!resumed) {
+                        pinnedConversations.clear();
+                        try { pinnedConversations.addAll(chatStore.pins(cacheScope())); }
+                        catch (android.database.SQLException e) {
+                            Toast.makeText(this,"无法读取置顶会话",Toast.LENGTH_SHORT).show();
+                        }
+                        show(Screen.INBOX);
+                    } else refreshActiveTimeline();
                     if (accountSync) {
                         restoreCache = !resumed;
                         requestRoomRefresh();
@@ -3184,6 +3289,9 @@ public final class ChatActivity extends Activity {
         transfer = null;
         downloadReady = null;
         hiddenMessages.clear();
+        pinnedConversations.clear();
+        inboxFilter = InboxFilter.ALL;
+        inboxQuery = "";
         roomsDirty = false;
         restoreCache = false;
         sendingItem = null;

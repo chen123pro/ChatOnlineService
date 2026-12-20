@@ -10,8 +10,10 @@ import org.json.JSONObject;
 import org.json.JSONException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /** Account-scoped cache. The sync cursor is committed together with its page. */
@@ -39,7 +41,7 @@ final class ChatStore extends SQLiteOpenHelper {
         final List<Outgoing> outgoing = new ArrayList<>();
     }
 
-    ChatStore(Context context) { super(context, "chat-cache.db", null, 4); }
+    ChatStore(Context context) { super(context, "chat-cache.db", null, 5); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE events(scope TEXT NOT NULL,id INTEGER NOT NULL,frame TEXT NOT NULL,"
@@ -53,6 +55,7 @@ final class ChatStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE drafts(scope TEXT NOT NULL,conversation TEXT NOT NULL,body TEXT NOT NULL,"
                 + "PRIMARY KEY(scope,conversation))");
         createHiddenTable(db);
+        createPinsTable(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
@@ -63,10 +66,31 @@ final class ChatStore extends SQLiteOpenHelper {
             // Older clients did not record whether an existing intent had been handed off.
             db.execSQL("UPDATE outbox SET attempted=1");
         }
+        if (oldVersion < 5) createPinsTable(db);
     }
 
     private static void createHiddenTable(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE hidden(scope TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(scope,id))");
+    }
+
+    private static void createPinsTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE pinned(scope TEXT NOT NULL,conversation TEXT NOT NULL,"
+                + "PRIMARY KEY(scope,conversation))");
+    }
+
+    Set<String> pins(String scope) {
+        Set<String> keys = new LinkedHashSet<>();
+        try (Cursor rows = getReadableDatabase().rawQuery(
+                "SELECT conversation FROM pinned WHERE scope=?", new String[]{scope})) {
+            while (rows.moveToNext()) keys.add(rows.getString(0));
+        }
+        return keys;
+    }
+
+    void pin(String scope, String key, boolean enabled) {
+        SQLiteDatabase db = getWritableDatabase();
+        if (enabled) db.execSQL("INSERT OR IGNORE INTO pinned VALUES(?,?)", new Object[]{scope,key});
+        else db.delete("pinned", "scope=? AND conversation=?", new String[]{scope,key});
     }
 
     void hide(String scope, long id) {
